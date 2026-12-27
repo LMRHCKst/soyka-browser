@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>spike</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 32px; background: #15161a; color: #e6e8ef;
+         font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 18px; }
+  table { border-collapse: collapse; }
+  td { padding: 6px 14px 6px 0; font-variant-numeric: tabular-nums; }
+  .ok { color: #6ee7a8; }
+  .no { color: #f87171; }
+  .meh { color: #fbbf24; }
+  code { background: #24262e; padding: 2px 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>spike</h1>
+<table id="out"></table>
+<div id="video" style="margin-top:24px"></div>
+<script>
+  const v = document.createElement('video');
+  const a = document.createElement('audio');
+  const checks = {
+    'H.264 baseline':  v.canPlayType('video/mp4; codecs="avc1.42E01E"'),
+    'H.264 high':      v.canPlayType('video/mp4; codecs="avc1.640028"'),
+    'AAC':             a.canPlayType('audio/mp4; codecs="mp4a.40.2"'),
+    'MP3':             a.canPlayType('audio/mpeg'),
+    'VP9':             v.canPlayType('video/webm; codecs="vp9"'),
+    'AV1':             v.canPlayType('video/mp4; codecs="av01.0.05M.08"'),
+    'Opus':            a.canPlayType('audio/webm; codecs="opus"'),
+  };
+  const rows = Object.entries(checks).map(([k, val]) => {
+    const cls = val === 'probably' ? 'ok' : val === 'maybe' ? 'meh' : 'no';
+    return `<tr><td>${k}</td><td class="${cls}">${val || 'нет'}</td></tr>`;
+  });
+  rows.push(`<tr><td>UA</td><td><code>${navigator.userAgent}</code></td></tr>`);
+  document.getElementById('out').innerHTML = rows.join('');
+</script>
+</body>
+</html>

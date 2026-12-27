@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light">
+<title>Чтение</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #ffffff; color: #1b1b1f;
+    font: 18px/1.75 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  }
+  .bar {
+    position: sticky; top: 0; z-index: 2; display: flex; gap: 8px; align-items: center;
+    padding: 10px 16px; background: #f7f8fa; border-bottom: 1px solid #e3e4e7;
+  }
+  .bar .spacer { flex: 1; }
+  .bar button {
+    padding: 6px 12px; border-radius: 8px; border: 1px solid #d7dae0; background: #fff;
+    color: #1b1b1f; font: inherit; font-size: 13px; cursor: pointer;
+  }
+  .bar .hint { color: #8b9099; font-size: 12px; }
+  article { max-width: 720px; margin: 0 auto; padding: 34px 32px 90px; }
+  h1 { font-size: 32px; line-height: 1.25; margin: 0 0 10px; }
+  .meta { color: #8b9099; font-size: 13px; margin-bottom: 26px; }
+  article p { margin: 0 0 18px; }
+  article h2 { font-size: 24px; margin: 32px 0 12px; }
+  article h3 { font-size: 19px; margin: 26px 0 10px; }
+  article img { max-width: 100%; height: auto; border-radius: 8px; }
+  article blockquote {
+    margin: 20px 0; padding: 8px 18px; border-left: 3px solid #1a6dff;
+    background: #f7f9ff; color: #33373d;
+  }
+  article pre, article code {
+    background: #f4f5f7; border-radius: 6px; font-family: Consolas, monospace; font-size: 14px;
+  }
+  article pre { padding: 14px; overflow: auto; }
+  article a { color: #1a6dff; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <button id="smaller" title="Мельче">А−</button>
+  <button id="bigger" title="Крупнее">А+</button>
+  <span class="spacer"></span>
+  <span class="hint">Режим чтения · Ctrl+Shift+R — вернуться к обычному виду</span>
+</div>
+<article>
+  <h1 id="title">Загрузка…</h1>
+  <div class="meta" id="meta"></div>
+  <div id="content">Текст извлекается…</div>
+</article>
+
+<script>
+  let size = 18;
+  const apply = () => { document.body.style.fontSize = size + 'px'; };
+  document.getElementById('bigger').addEventListener('click', () => { size = Math.min(30, size + 2); apply(); });
+  document.getElementById('smaller').addEventListener('click', () => { size = Math.max(13, size - 2); apply(); });
+
+  window.soykaReader = {
+    render(data) {
+      if (!data) return null;
+      document.title = (data.title || 'Чтение') + ' — чтение';
+      document.getElementById('title').textContent = data.title || 'Без заголовка';
+      const src = data.source || '';
+      let host = '';
+      try { host = src ? new URL(src).host : ''; } catch { host = ''; }
+      document.getElementById('meta').textContent = host ? ('Источник: ' + host) : '';
+      document.getElementById('content').innerHTML = data.html || '';
+      return 'ok';
+    }
+  };
+
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage({ soykaReaderReady: true });
+  }
+</script>
+</body>
+</html>

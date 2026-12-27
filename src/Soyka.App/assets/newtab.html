@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light">
+<title>Новая вкладка</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: #ffffff; color: #1b1b1f;
+    font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { width: 100%; max-width: 760px; padding: 40px 32px; }
+  .brand { font-size: 13px; letter-spacing: .18em; text-transform: uppercase; color: #8b9099; margin-bottom: 10px; }
+  h1 { font-size: 26px; font-weight: 600; margin: 0 0 22px; color: #14151a; }
+  form { display: flex; gap: 8px; margin-bottom: 34px; }
+  input {
+    flex: 1; height: 46px; padding: 0 16px; border-radius: 10px; border: 1px solid #e3e4e7;
+    background: #f7f8fa; color: #1b1b1f; font: inherit; outline: none;
+  }
+  input::placeholder { color: #949aa3; }
+  input:focus { border-color: #1a6dff; background: #ffffff; box-shadow: 0 0 0 3px #e7eefc; }
+  button {
+    width: 46px; height: 46px; border-radius: 10px; border: 0; cursor: pointer;
+    background: #1a6dff; color: #ffffff; font-size: 18px; font-weight: 600;
+  }
+  button:active { transform: translateY(1px); }
+  .label { font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: #8b9099; margin: 0 0 10px; }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 28px; min-height: 92px; }
+  .tile {
+    display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 10px;
+    background: #f7f8fa; border: 1px solid #eceef1; text-decoration: none; color: #2c2f36;
+    transition: background .12s, border-color .12s;
+  }
+  .tile:hover { background: #eef1f5; border-color: #dfe3e9; }
+  .dot {
+    width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+    font-weight: 600; font-size: 14px; color: #ffffff;
+  }
+  .name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .quick { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    padding: 6px 12px; border-radius: 999px; background: #f7f8fa; border: 1px solid #eceef1;
+    color: #4a4f57; text-decoration: none; font-size: 12px;
+  }
+  .chip:hover { color: #1b1b1f; border-color: #dfe3e9; background: #eef1f5; }
+  .empty { color: #8b9099; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">Сойка</div>
+  <h1>Куда идём?</h1>
+
+  <form id="search">
+    <input id="q" placeholder="Поиск в Яндексе или адрес" autocomplete="off" spellcheck="false">
+    <button type="submit" title="Найти">→</button>
+  </form>
+
+  <p class="label">Часто открываю</p>
+  <div class="tiles" id="tiles"><span class="empty">Пока пусто — сайты появятся, когда наберётся история.</span></div>
+
+  <div class="quick">
+    <a class="chip" href="https://mail.yandex.ru">Почта</a>
+    <a class="chip" href="https://disk.yandex.ru">Диск</a>
+    <a class="chip" href="https://calendar.yandex.ru">Календарь</a>
+    <a class="chip" href="https://yandex.ru/maps">Карты</a>
+    <a class="chip" href="https://yandex.ru/weather">Погода</a>
+    <a class="chip" href="https://www.kinopoisk.ru">Кинопоиск</a>
+    <a class="chip" href="https://github.com">GitHub</a>
+    <a class="chip" href="https://habr.com">Хабр</a>
+  </div>
+</div>
+
+<script>
+  const palette = ['#3f7bf0', '#31a06b', '#d38a2c', '#8a5cd8', '#d95757', '#2f9aa8'];
+
+  function colorFor(text) {
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) | 0;
+    return palette[Math.abs(hash) % palette.length];
+  }
+
+  function hostOf(url) {
+    try { return new URL(url).host.replace(/^www\./, ''); } catch { return url; }
+  }
+
+  function letterOf(text) {
+    const clean = text.replace(/^www\./, '');
+    return (clean[0] || '?').toUpperCase();
+  }
+
+  function render(list) {
+    const box = document.getElementById('tiles');
+    if (!Array.isArray(list) || list.length === 0) return;
+
+    box.innerHTML = '';
+    for (const site of list.slice(0, 8)) {
+      const host = hostOf(site.url);
+      const a = document.createElement('a');
+      a.className = 'tile';
+      a.href = site.url;
+      a.title = site.title || host;
+
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      dot.style.background = colorFor(host);
+      dot.textContent = letterOf(host);
+
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = site.title && site.title.length < 40 ? site.title : host;
+
+      a.append(dot, name);
+      box.append(a);
+    }
+  }
+
+  window.soyka = { sites: render };
+
+  document.getElementById('search').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const query = document.getElementById('q').value.trim();
+    if (!query) return;
+    if (/^[a-z]+:\/\//i.test(query)) { location.href = query; return; }
+    if (/^[^\s]+\.[a-z]{2,}([/?#].*)?$/i.test(query)) { location.href = 'https://' + query; return; }
+    location.href = 'https://yandex.ru/search/?text=' + encodeURIComponent(query);
+  });
+</script>
+</body>
+</html>

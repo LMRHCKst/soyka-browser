@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Тест блокировщика</title>
+<style>
+  body { font: 14px/1.6 "Segoe UI", sans-serif; margin: 40px; color: #1b1b1f; }
+  h1 { font-size: 20px; }
+  .row { margin: 8px 0; }
+  img { width: 40px; height: 40px; border: 1px solid #ddd; display: inline-block; }
+  code { background: #f4f5f7; padding: 2px 6px; border-radius: 4px; }
+  button { padding: 8px 14px; border-radius: 8px; border: 1px solid #d7dae0; background: #f7f8fa; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>Тест блокировщика и загрузок</h1>
+
+<p>Часть картинок должна быть заблокирована: счётчик в адресной строке покажет их число.</p>
+
+<div class="row"><code>an.yandex.ru</code> <img src="https://an.yandex.ru/ad/1.png" alt=""></div>
+<div class="row"><code>mc.yandex.ru</code> <img src="https://mc.yandex.ru/watch/1.png" alt=""></div>
+<div class="row"><code>doubleclick.net</code> <img src="https://doubleclick.net/pixel.png" alt=""></div>
+<div class="row"><code>googlesyndication.com</code> <img src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js" alt=""></div>
+<div class="row"><code>top-fwz1.mail.ru</code> <img src="https://top-fwz1.mail.ru/counter/1.png" alt=""></div>
+<div class="row"><code>example.com (не блокируется)</code> <img src="https://example.com/favicon.ico" alt=""></div>
+
+<p><button id="dl">Скачать тестовый файл</button></p>
+
+<script>
+  document.getElementById('dl').addEventListener('click', () => {
+    const blob = new Blob(['soyka test ' + new Date().toISOString()], { type: 'text/plain' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'soyka-test.txt';
+    document.body.append(link);
+    link.click();
+  });
+
+  // шумные картинки, чтобы гарантированно дёрнуть заблокированные хосты
+  for (const host of ['an.yandex.ru', 'mc.yandex.ru', 'doubleclick.net']) {
+    const probe = new Image();
+    probe.src = 'https://' + host + '/probe-' + Math.random() + '.gif';
+  }
+</script>
+</body>
+</html>

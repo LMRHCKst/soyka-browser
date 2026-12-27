@@ -1,0 +1,22 @@
+# Сборка .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+
+# Rust
+target/
+
+# Python
+__pycache__/
+*.pyc
+
+# Личные скриншоты и профили
+screenshots/
+docs/screenshots/
+
+# Логи и локальные данные
+*.log
+*.tmp
+*.cache

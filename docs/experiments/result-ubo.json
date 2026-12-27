@@ -1,0 +1,20 @@
+{
+  "electron": "45.3.0",
+  "chromium": "156.0.8078.96",
+  "ubo": true,
+  "startMs": 32,
+  "ext": {
+    "id": "gphjkhaangghcnnecoelmmdfallenenh",
+    "name": "uBlock Origin",
+    "mv": 2
+  },
+  "loadMs": 1222,
+  "title": "Публикации / Моя лента / Хабр",
+  "memMB": 532,
+  "procs": 5,
+  "adHosts": [
+    "yandex.ru",
+    "mc.yandex.ru"
+  ],
+  "adCount": 2
+}

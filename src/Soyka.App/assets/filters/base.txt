@@ -1,0 +1,71 @@
+# Базовый список блокировки Сойки.
+# Формат: hosts, ABP "||domain^" или просто домен. Исключения — "@@domain".
+# Лежит рядом с exe, дополняется файлами из %LOCALAPPDATA%\Soyka\filters.
+
+# --- Яндекс: рекламные и метрические хосты ---
+an.yandex.ru
+ads.yandex.ru
+awaps.yandex.ru
+mc.yandex.ru
+yandexadexchange.net
+adfox.ru
+ads.adfox.ru
+banners.adfox.ru
+ad.adriver.ru
+adriver.ru
+ad.mail.ru
+r.mail.ru
+top-fwz1.mail.ru
+rs.mail.ru
+awaps.yandex.net
+
+# --- Google ---
+doubleclick.net
+googleadservices.com
+googlesyndication.com
+googletagservices.com
+googletagmanager.com
+adservice.google.com
+pagead2.googlesyndication.com
+partner.googleadservices.com
+ssl.google-analytics.com
+google-analytics.com
+analytics.google.com
+ad.doubleclick.net
+static.doubleclick.net
+
+# --- международные сети и трекеры ---
+criteo.com
+criteo.net
+rubiconproject.com
+pubmatic.com
+openx.net
+adnxs.com
+smartadserver.com
+casalemedia.com
+33across.com
+bidswitch.net
+adsrvr.org
+demdex.net
+omtrdc.net
+scorecardresearch.com
+quantserve.com
+taboola.com
+outbrain.com
+mgid.com
+zedo.com
+advertising.com
+yieldmo.com
+moatads.com
+amazon-adsystem.com
+media.net
+sizmek.com
+serving-sys.com
+
+# --- аналитика ---
+hotjar.com
+mouseflow.com
+fullstory.com
+crazyegg.com
+clarity.ms
+statcounter.com

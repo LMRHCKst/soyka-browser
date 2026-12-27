@@ -1,0 +1,629 @@
+<Window x:Class="Soyka.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:infra="clr-namespace:Soyka.Infrastructure"
+        Title="Сойка" Icon="assets/soyka.ico" Height="900" Width="1440" MinWidth="920" MinHeight="560"
+        WindowStartupLocation="Manual" WindowStyle="None" ResizeMode="CanResize"
+        Background="#F3F3F3" UseLayoutRounding="True" SnapsToDevicePixels="True"
+        FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13"
+        Foreground="#E9EBF2" TextOptions.TextFormattingMode="Display">
+
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0" ResizeBorderThickness="6" GlassFrameThickness="0"
+                      CornerRadius="0" UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
+
+    <Window.Resources>
+        <SolidColorBrush x:Key="Bg" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="Chrome" Color="#F3F3F3" />
+        <SolidColorBrush x:Key="Panel" Color="#F7F7F8" />
+        <SolidColorBrush x:Key="Field" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="Hover" Color="#E7E8EA" />
+        <SolidColorBrush x:Key="Active" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="Line" Color="#E2E3E6" />
+        <SolidColorBrush x:Key="Text" Color="#1B1B1F" />
+        <SolidColorBrush x:Key="Muted" Color="#5F6368" />
+        <SolidColorBrush x:Key="Dim" Color="#8B9099" />
+        <SolidColorBrush x:Key="Accent" Color="#1A6DFF" />
+        <SolidColorBrush x:Key="AccentDim" Color="#E7EEFC" />
+        <SolidColorBrush x:Key="Danger" Color="#F87171" />
+
+        <FontFamily x:Key="Icon">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+
+        <infra:BoolToVisibilityConverter x:Key="BoolToVis" />
+        <infra:BoolToVisibilityConverter x:Key="InvBoolToVis" Invert="True" />
+        <infra:EmptyToCollapsedConverter x:Key="EmptyToCollapsed" />
+        <infra:NullVisibilityConverter x:Key="NullToCollapsed" />
+        <infra:NullVisibilityConverter x:Key="NullToVisible" Invert="True" />
+
+        <!-- скроллбары -->
+        <Style TargetType="ScrollBar">
+            <Setter Property="Width" Value="8" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="Transparent">
+                            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                <Track.Thumb>
+                                    <Thumb>
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border CornerRadius="4" Background="#C4C7CC" Margin="2,0" />
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="Orientation" Value="Horizontal">
+                    <Setter Property="Width" Value="Auto" />
+                    <Setter Property="Height" Value="8" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="IconBtn" TargetType="Button">
+            <Setter Property="Width" Value="32" />
+            <Setter Property="Height" Value="32" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{StaticResource Text}" />
+            <Setter Property="FontFamily" Value="{StaticResource Icon}" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="B" Background="{TemplateBinding Background}" CornerRadius="7">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="B" Property="Background" Value="{StaticResource Hover}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="B" Property="Background" Value="{StaticResource Active}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.3" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="TinyBtn" TargetType="Button" BasedOn="{StaticResource IconBtn}">
+            <Setter Property="Width" Value="24" />
+            <Setter Property="Height" Value="24" />
+            <Setter Property="FontSize" Value="10" />
+        </Style>
+
+        <Style x:Key="WinBtn" TargetType="Button">
+            <Setter Property="Width" Value="46" />
+            <Setter Property="Height" Value="38" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{StaticResource Muted}" />
+            <Setter Property="FontFamily" Value="{StaticResource Icon}" />
+            <Setter Property="FontSize" Value="10" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="B" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="B" Property="Background" Value="{StaticResource Hover}" />
+                                <Setter Property="Foreground" Value="{StaticResource Text}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="WinCloseBtn" TargetType="Button" BasedOn="{StaticResource WinBtn}">
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#C42B1C" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="CleanList" TargetType="ListBox">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+            <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="Margin" Value="0" />
+                        <Setter Property="Background" Value="Transparent" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListBoxItem">
+                                    <Border x:Name="B" Background="Transparent" CornerRadius="6">
+                                        <ContentPresenter />
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="B" Property="Background" Value="{StaticResource Hover}" />
+                                        </Trigger>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="B" Property="Background" Value="{StaticResource AccentDim}" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="TabContainer" TargetType="ListBoxItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="Margin" Value="0,1" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="B" Height="36" CornerRadius="7" Background="Transparent">
+                            <ContentPresenter />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="B" Property="Background" Value="{StaticResource Hover}" />
+                            </Trigger>
+                            <DataTrigger Binding="{Binding IsActive}" Value="True">
+                                <Setter TargetName="B" Property="Background" Value="{StaticResource Active}" />
+                            </DataTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="Bare" TargetType="TextBox">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Foreground" Value="{StaticResource Text}" />
+            <Setter Property="CaretBrush" Value="{StaticResource Accent}" />
+            <Setter Property="SelectionBrush" Value="{StaticResource Accent}" />
+            <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <ScrollViewer x:Name="PART_ContentHost" Background="Transparent" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ChipButton" TargetType="Button">
+            <Setter Property="Padding" Value="10,4" />
+            <Setter Property="Margin" Value="0,0,6,0" />
+            <Setter Property="Background" Value="#F2F3F5" />
+            <Setter Property="Foreground" Value="{StaticResource Text}" />
+            <Setter Property="BorderBrush" Value="{StaticResource Line}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="B" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="B" Property="Background" Value="#E7E9EC" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="MenuItemStyle" TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{StaticResource Text}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="10,6" />
+        </Style>
+
+        <Style TargetType="ContextMenu">
+            <Setter Property="Background" Value="#FFFFFF" />
+            <Setter Property="BorderBrush" Value="{StaticResource Line}" />
+            <Setter Property="Foreground" Value="{StaticResource Text}" />
+            <Setter Property="Padding" Value="4" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="4">
+                            <StackPanel IsItemsHost="True" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{StaticResource Text}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="B" Background="Transparent" CornerRadius="5" Padding="10,6">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="{TemplateBinding Icon}" FontFamily="{StaticResource Icon}"
+                                           FontSize="12" Foreground="{StaticResource Muted}" Width="22" VerticalAlignment="Center" />
+                                <ContentPresenter ContentSource="Header" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="B" Property="Background" Value="{StaticResource Hover}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.4" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <DataTemplate x:Key="TabTemplate">
+            <Grid Margin="4,0,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="26" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="26" />
+                </Grid.ColumnDefinitions>
+
+                <Border Grid.Column="0" Grid.ColumnSpan="3" Width="3" HorizontalAlignment="Left"
+                        Margin="-4,3,0,3" CornerRadius="1.5" Background="{Binding GroupBrush}" />
+
+                <Grid Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center">
+                    <TextBlock Text="&#xE774;" FontFamily="{StaticResource Icon}" FontSize="11"
+                               Foreground="{StaticResource Dim}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                               Visibility="{Binding Favicon, Converter={StaticResource NullToVisible}}" />
+                    <Image Source="{Binding Favicon}" Stretch="Uniform"
+                           Visibility="{Binding Favicon, Converter={StaticResource NullToCollapsed}}" />
+                    <Ellipse Width="5" Height="5" Fill="{StaticResource Accent}" HorizontalAlignment="Right"
+                             VerticalAlignment="Top" Visibility="{Binding IsLoading, Converter={StaticResource BoolToVis}}" />
+                </Grid>
+
+                <TextBlock Grid.Column="1" Text="{Binding Title}" TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" Margin="6,0,4,0" FontSize="12.5"
+                           Foreground="{StaticResource Text}" />
+                <Button Grid.Column="2" Style="{StaticResource TinyBtn}" Content="&#xE711;"
+                        Tag="{Binding}" Click="CloseTab_Click" Opacity="0.55" ToolTip="Закрыть вкладку (Ctrl+W)" />
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="SuggestTemplate">
+            <Grid Height="34" Margin="6,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="24" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="{Binding Glyph}" FontFamily="{StaticResource Icon}" FontSize="12"
+                           Foreground="{StaticResource Muted}" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1" Text="{Binding Title}" TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" Foreground="{StaticResource Text}" />
+                <TextBlock Grid.Column="2" Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" Foreground="{StaticResource Dim}" FontSize="11" Margin="10,0,6,0" MaxWidth="240" />
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="PanelTemplate">
+            <Grid Height="46" Margin="6,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="26" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="{Binding Glyph}" FontFamily="{StaticResource Icon}" FontSize="12"
+                           Foreground="{StaticResource Muted}" VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" FontSize="12.5" Foreground="{StaticResource Text}" />
+                    <TextBlock Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis" FontSize="11" Foreground="{StaticResource Dim}" />
+                </StackPanel>
+            </Grid>
+        </DataTemplate>
+    </Window.Resources>
+
+    <Border x:Name="RootBorder" Background="{StaticResource Bg}">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition x:Name="TitleRow" Height="38" />
+                <RowDefinition x:Name="ToolbarRow" Height="48" />
+                <RowDefinition x:Name="FindRow" Height="0" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="22" />
+            </Grid.RowDefinitions>
+
+            <!-- ===== заголовок окна ===== -->
+            <Grid x:Name="TitleBar" Grid.Row="0" Background="{StaticResource Chrome}"
+                  MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Orientation="Horizontal" Margin="12,0,0,0" VerticalAlignment="Center">
+                    <Image Width="18" Height="18" Source="assets/soyka.ico" />
+                    <Border Width="18" Height="18" CornerRadius="5" Background="{StaticResource Accent}" Visibility="Collapsed">
+                        <TextBlock Text="С" FontSize="11" FontWeight="Bold" Foreground="#FFFFFF"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <TextBlock Text="Сойка" Margin="8,0,0,0" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ProfileBadge" Text="" Margin="6,0,0,0" FontSize="12" Foreground="{StaticResource Muted}"
+                               VerticalAlignment="Center" Visibility="Collapsed" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Center">
+                    <TextBlock x:Name="WindowTitle" Text="" FontSize="12" Foreground="{StaticResource Dim}" TextTrimming="CharacterEllipsis" MaxWidth="700" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="2" Orientation="Horizontal">
+                    <Button Style="{StaticResource WinBtn}" Content="&#xE921;" Click="Minimize_Click" ToolTip="Свернуть" />
+                    <Button x:Name="MaxButton" Style="{StaticResource WinBtn}" Content="&#xE922;" Click="Maximize_Click" ToolTip="Развернуть" />
+                    <Button Style="{StaticResource WinCloseBtn}" Content="&#xE8BB;" Click="CloseWindow_Click" ToolTip="Закрыть" />
+                </StackPanel>
+            </Grid>
+
+            <!-- ===== панель инструментов ===== -->
+            <Grid x:Name="ToolbarPanel" Grid.Row="1" Background="{StaticResource Chrome}" Margin="8,0,10,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BackButton" Style="{StaticResource IconBtn}" Content="&#xE72B;" Click="Back_Click" ToolTip="Назад (Alt+←)" />
+                    <Button x:Name="ForwardButton" Style="{StaticResource IconBtn}" Content="&#xE72A;" Click="Forward_Click" ToolTip="Вперёд (Alt+→)" />
+                    <Button x:Name="ReloadButton" Style="{StaticResource IconBtn}" Content="&#xE72C;" Click="Reload_Click" ToolTip="Обновить (F5)" />
+                </StackPanel>
+
+                <Border Grid.Column="1" Height="34" Background="{StaticResource Field}" CornerRadius="9" Margin="10,0"
+                        VerticalAlignment="Center">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="30" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <TextBlock x:Name="SecurityGlyph" Grid.Column="0" Text="&#xE72E;" FontFamily="{StaticResource Icon}"
+                                   FontSize="11" Foreground="{StaticResource Muted}"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" ToolTip="Адрес" />
+
+                        <Grid Grid.Column="1">
+                            <TextBlock x:Name="AddressPlaceholder" Text="Поиск в Яндексе или адрес"
+                                       Foreground="{StaticResource Dim}" VerticalAlignment="Center"
+                                       IsHitTestVisible="False" Margin="1,0,0,0" />
+                            <TextBox x:Name="AddressBar" Style="{StaticResource Bare}"
+                                     VerticalAlignment="Center" TextChanged="AddressBar_TextChanged"
+                                     KeyDown="AddressBar_KeyDown" GotKeyboardFocus="AddressBar_GotKeyboardFocus"
+                                     LostKeyboardFocus="AddressBar_LostKeyboardFocus" />
+                        </Grid>
+
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0">
+                            <Border x:Name="ZoomChip" Background="{StaticResource AccentDim}" CornerRadius="5" Padding="6,2"
+                                    Margin="0,0,6,0" Visibility="Collapsed" ToolTip="Масштаб страницы (Ctrl+0 — сброс)">
+                                <TextBlock x:Name="ZoomChipText" FontSize="11" Foreground="{StaticResource Accent}" Text="100%" />
+                            </Border>
+                            <Border x:Name="BlockedChip" Background="#E7F5EC" CornerRadius="5" Padding="6,2" Cursor="Hand"
+                                    MouseLeftButtonUp="BlockedChip_Click"
+                                    Visibility="Collapsed" ToolTip="Заблокировано рекламы и трекеров (нажми, чтобы настроить)">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xEA18;" FontFamily="{StaticResource Icon}" FontSize="10"
+                                               Foreground="#0F7B45" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="BlockedChipText" FontSize="11" Foreground="#0F7B45" Margin="4,0,0,0" Text="0" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="StarButton" Style="{StaticResource IconBtn}" Content="&#xE734;" Click="Star_Click" ToolTip="В закладки (Ctrl+D)" />
+                    <Button Style="{StaticResource IconBtn}" Content="&#xE896;" Click="Downloads_Click" ToolTip="Загрузки (Ctrl+J)" />
+                    <Button Style="{StaticResource IconBtn}" Content="&#xE712;" Click="Menu_Click" ToolTip="Меню" />
+                </StackPanel>
+            </Grid>
+
+            <!-- ===== поиск на странице ===== -->
+            <Border x:Name="FindBar" Grid.Row="2" Background="{StaticResource Chrome}" Visibility="Collapsed">
+                <Grid Margin="12,0,10,0" Height="40">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="&#xE721;" FontFamily="{StaticResource Icon}" FontSize="12"
+                               Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <TextBox x:Name="FindBox" Grid.Column="1" Style="{StaticResource Bare}" VerticalAlignment="Center"
+                             KeyDown="FindBox_KeyDown" TextChanged="FindBox_TextChanged" />
+                    <StackPanel Grid.Column="2" Orientation="Horizontal">
+                        <TextBlock x:Name="FindStatus" Text="" Foreground="{StaticResource Dim}" FontSize="11"
+                                   VerticalAlignment="Center" Margin="8,0" />
+                        <Button Style="{StaticResource IconBtn}" Content="&#xE70D;" Click="FindPrev_Click" ToolTip="Предыдущее (Shift+Enter)" />
+                        <Button Style="{StaticResource IconBtn}" Content="&#xE70E;" Click="FindNext_Click" ToolTip="Следующее (Enter)" />
+                        <Button Style="{StaticResource IconBtn}" Content="&#xE711;" Click="FindClose_Click" ToolTip="Закрыть (Esc)" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- ===== содержимое ===== -->
+            <Grid Grid.Row="3">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition x:Name="TabsColumn" Width="248" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- вкладки -->
+                <Grid Grid.Column="0" Background="{StaticResource Panel}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="40" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <Grid x:Name="TabsHeaderRow" Grid.Row="0" Margin="14,0,8,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="ВКЛАДКИ" FontSize="10" Foreground="{StaticResource Dim}" VerticalAlignment="Center"
+                                   FontWeight="SemiBold" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button Style="{StaticResource TinyBtn}" Content="&#xE710;" Click="NewTab_Click" ToolTip="Новая вкладка (Ctrl+T)" />
+                            <Button Style="{StaticResource TinyBtn}" Content="&#xE76B;" Click="ToggleTabsPanel_Click" ToolTip="Свернуть панель вкладок" />
+                        </StackPanel>
+                    </Grid>
+
+                    <StackPanel x:Name="CollapsedRail" Visibility="Collapsed" Grid.Row="0" Grid.RowSpan="3"
+                                VerticalAlignment="Top" Margin="0,8,0,0">
+                        <Button Style="{StaticResource IconBtn}" Width="32" Height="32" Margin="8,0,0,0"
+                                Content="&#xE76C;" Click="ToggleTabsPanel_Click" ToolTip="Развернуть панель вкладок" />
+                        <Button Style="{StaticResource IconBtn}" Width="32" Height="32" Margin="8,6,0,0"
+                                Content="&#xE710;" Click="NewTab_Click" ToolTip="Новая вкладка (Ctrl+T)" />
+                    </StackPanel>
+
+                    <ListBox x:Name="TabList" Grid.Row="1" Background="Transparent" BorderThickness="0"
+                             ItemContainerStyle="{StaticResource TabContainer}" ItemTemplate="{StaticResource TabTemplate}"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" Margin="4,0,6,0"
+                             AllowDrop="True"
+                             SelectionChanged="TabList_SelectionChanged"
+                             PreviewMouseLeftButtonDown="TabList_PreviewMouseLeftButtonDown"
+                             PreviewMouseMove="TabList_PreviewMouseMove"
+                             DragOver="TabList_DragOver" Drop="TabList_Drop"
+                             PreviewMouseRightButtonUp="TabList_PreviewMouseRightButtonUp" />
+
+                    <Border x:Name="TabsFooterRow" Grid.Row="2" Padding="14,8" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0">
+                        <TextBlock x:Name="TabsFooter" Text="" FontSize="11" Foreground="{StaticResource Dim}" />
+                    </Border>
+                </Grid>
+
+                <!-- страница -->
+                <Grid Grid.Column="1" x:Name="BrowserHost" Background="{StaticResource Bg}">
+                    <Grid x:Name="EmptyState" Visibility="Collapsed" Background="{StaticResource Bg}">
+                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <TextBlock Text="Нет открытых вкладок" FontSize="18" FontWeight="SemiBold"
+                                       Foreground="{StaticResource Text}" HorizontalAlignment="Center" />
+                            <TextBlock Text="Закрыл всё — открой новую или верни прошлую" FontSize="12"
+                                       Foreground="{StaticResource Muted}" HorizontalAlignment="Center" Margin="0,6,0,16" />
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                <Button Content="Новая вкладка" Padding="18,9" Click="NewTab_Click" />
+                                <Button Content="Вернуть закрытую" Padding="18,9" Margin="8,0,0,0" Click="ReopenLast_Click" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+
+                <!-- боковая панель -->
+                <Border x:Name="SidePanel" Grid.Column="2" Width="360" Background="{StaticResource Panel}"
+                        BorderBrush="{StaticResource Line}" BorderThickness="1,0,0,0" Visibility="Collapsed">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="44" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <Grid x:Name="SideHeaderRow" Grid.Row="0" Margin="14,0,8,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="SideTitle" Text="Панель" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Text}"
+                                       VerticalAlignment="Center" />
+                            <Button Grid.Column="1" Style="{StaticResource TinyBtn}" Content="&#xE711;" Click="SideClose_Click" />
+                        </Grid>
+
+                        <WrapPanel Grid.Row="1" Orientation="Horizontal" Margin="10,0,10,8">
+                            <Button Content="Закладки" Click="SideBookmarks_Click" Style="{StaticResource ChipButton}" />
+                            <Button Content="История" Click="SideHistory_Click" Style="{StaticResource ChipButton}" />
+                            <Button Content="Загрузки" Click="SideDownloads_Click" Style="{StaticResource ChipButton}" />
+                            <Button Content="Заметки" Click="SideNotes_Click" Style="{StaticResource ChipButton}" />
+                            <Button Content="＋ Заметка" Click="SideAddNote_Click" Style="{StaticResource ChipButton}"
+                                    ToolTip="Сохранить заметку о текущей странице" />
+                        </WrapPanel>
+
+                        <ListBox x:Name="SideList" Grid.Row="2" Style="{StaticResource CleanList}"
+                                 ItemTemplate="{StaticResource PanelTemplate}" Margin="4,0,6,8"
+                                 MouseDoubleClick="SideList_DoubleClick"
+                                 PreviewMouseRightButtonUp="SideList_PreviewMouseRightButtonUp" />
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- ===== статус ===== -->
+            <Border x:Name="StatusBarRow" Grid.Row="4" Background="{StaticResource Chrome}">
+                <Grid Margin="14,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="StatusText" Text="" FontSize="11" Foreground="{StaticResource Dim}"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="TrafficText" Grid.Column="1" Text="" FontSize="11"
+                               Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="12,0,0,0"
+                               ToolTip="Трафик за сеанс: получено данных и число запросов" />
+                </Grid>
+            </Border>
+
+            <!-- ===== подсказки адресной строки ===== -->
+            <Popup x:Name="SuggestPopup" PlacementTarget="{Binding ElementName=AddressBar}" Placement="Bottom"
+                   StaysOpen="False" AllowsTransparency="True" PopupAnimation="None" Focusable="False">
+                <Border Background="#FFFFFF" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="9"
+                        Padding="4" Width="{Binding ActualWidth, ElementName=AddressBar}">
+                    <ListBox x:Name="SuggestList" Style="{StaticResource CleanList}" MaxHeight="330"
+                             ItemTemplate="{StaticResource SuggestTemplate}" MouseLeftButtonUp="SuggestList_Click" />
+                </Border>
+            </Popup>
+
+            <!-- ===== палитра команд ===== -->
+            <Popup x:Name="PalettePopup" PlacementTarget="{Binding ElementName=RootBorder}" Placement="Center"
+                   StaysOpen="False" AllowsTransparency="True" PopupAnimation="None">
+                <Border Background="#FFFFFF" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="12"
+                        Padding="8" Width="560">
+                    <StackPanel>
+                        <Border Background="#F7F8FA" BorderBrush="{StaticResource Line}" BorderThickness="1"
+                                CornerRadius="8" Margin="6,2,6,8">
+                            <Grid Height="36">
+                                <TextBlock x:Name="PalettePlaceholder" Text="Команда или действие" Foreground="{StaticResource Dim}"
+                                           Margin="12,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" />
+                                <TextBox x:Name="PaletteBox" Style="{StaticResource Bare}" Margin="10,0"
+                                         VerticalAlignment="Center" KeyDown="PaletteBox_KeyDown"
+                                         TextChanged="PaletteBox_TextChanged" />
+                            </Grid>
+                        </Border>
+                        <ListBox x:Name="PaletteList" Style="{StaticResource CleanList}" MaxHeight="380"
+                                 ItemTemplate="{StaticResource SuggestTemplate}" MouseLeftButtonUp="PaletteList_Click" />
+                    </StackPanel>
+                </Border>
+            </Popup>
+        </Grid>
+    </Border>
+</Window>

@@ -1,0 +1,528 @@
+using System.Globalization;
+using Microsoft.Data.Sqlite;
+
+namespace Soyka.Core.Data;
+
+public sealed record HistoryEntry(string Url, string Title, long VisitedAt, int Visits);
+public sealed record BookmarkEntry(long Id, string Url, string Title, long CreatedAt);
+public sealed record DownloadEntry(long Id, string Url, string Path, long Total, long Received, string State, long StartedAt);
+public sealed record TopSite(string Url, string Title, int Visits);
+public sealed record NoteEntry(long Id, string Url, string Title, string Body, long CreatedAt);
+public sealed record ClosedTabEntry(long Id, string Url, string Title, long ClosedAt);
+
+/// <summary>Всё, что браузер помнит о себе: история, закладки, загрузки, настройки.</summary>
+public sealed class Store
+{
+    private readonly string _path;
+
+    public Store(string path)
+    {
+        _path = path;
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        Initialize();
+    }
+
+    public string Path_ => _path;
+
+    private SqliteConnection Open()
+    {
+        var connection = new SqliteConnection($"Data Source={_path};Cache=Shared");
+        connection.Open();
+        using var pragma = connection.CreateCommand();
+        pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
+        pragma.ExecuteNonQuery();
+        return connection;
+    }
+
+    private void Initialize()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS history(
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                visited_at INTEGER NOT NULL,
+                visits INTEGER NOT NULL DEFAULT 1);
+            CREATE UNIQUE INDEX IF NOT EXISTS ix_history_url ON history(url);
+            CREATE INDEX IF NOT EXISTS ix_history_time ON history(visited_at DESC);
+
+            CREATE TABLE IF NOT EXISTS bookmarks(
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL);
+
+            CREATE TABLE IF NOT EXISTS downloads(
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                total INTEGER NOT NULL DEFAULT 0,
+                received INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'active',
+                started_at INTEGER NOT NULL);
+
+            CREATE TABLE IF NOT EXISTS settings(
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL);
+
+            CREATE TABLE IF NOT EXISTS blocker_allow(
+                host TEXT PRIMARY KEY,
+                added_at INTEGER NOT NULL);
+
+            CREATE TABLE IF NOT EXISTS site_settings(
+                origin TEXT PRIMARY KEY,
+                zoom REAL NOT NULL DEFAULT 1.0,
+                dark INTEGER NOT NULL DEFAULT 0);
+
+            CREATE TABLE IF NOT EXISTS notes(
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS ix_notes_time ON notes(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS recently_closed(
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                closed_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS ix_closed_time ON recently_closed(closed_at DESC);
+
+            CREATE TABLE IF NOT EXISTS site_permissions(
+                origin TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                allowed INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(origin, kind));
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+    // ---------- история ----------
+
+    public void AddVisit(string url, string title)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO history(url, title, visited_at, visits) VALUES($u, $t, $ts, 1)
+            ON CONFLICT(url) DO UPDATE SET
+                title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE history.title END,
+                visited_at = excluded.visited_at,
+                visits = history.visits + 1;
+            """;
+        cmd.Parameters.AddWithValue("$u", url);
+        cmd.Parameters.AddWithValue("$t", title ?? "");
+        cmd.Parameters.AddWithValue("$ts", Now());
+        cmd.ExecuteNonQuery();
+    }
+
+    public void UpdateTitle(string url, string title)
+    {
+        if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(title)) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "UPDATE history SET title = $t WHERE url = $u";
+        cmd.Parameters.AddWithValue("$t", title);
+        cmd.Parameters.AddWithValue("$u", url);
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<HistoryEntry> History(string query = "", int limit = 200)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            cmd.CommandText = "SELECT url, title, visited_at, visits FROM history ORDER BY visited_at DESC LIMIT $n";
+        }
+        else
+        {
+            cmd.CommandText = """
+                SELECT url, title, visited_at, visits FROM history
+                WHERE title LIKE $q OR url LIKE $q
+                ORDER BY visits DESC, visited_at DESC LIMIT $n
+                """;
+            cmd.Parameters.AddWithValue("$q", "%" + query.Trim() + "%");
+        }
+        cmd.Parameters.AddWithValue("$n", limit);
+
+        var result = new List<HistoryEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            result.Add(new HistoryEntry(reader.GetString(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt32(3)));
+        return result;
+    }
+
+    public IReadOnlyList<TopSite> TopSites(int limit = 8)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT url, title, visits FROM history
+            WHERE url LIKE 'http%'
+            GROUP BY url ORDER BY visits DESC, visited_at DESC LIMIT $n
+            """;
+        cmd.Parameters.AddWithValue("$n", limit);
+
+        var result = new List<TopSite>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            result.Add(new TopSite(reader.GetString(0), reader.GetString(1), reader.GetInt32(2)));
+        return result;
+    }
+
+    public void ClearHistory()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM history";
+        cmd.ExecuteNonQuery();
+    }
+
+    // ---------- закладки ----------
+
+    public IReadOnlyList<BookmarkEntry> Bookmarks()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, url, title, created_at FROM bookmarks ORDER BY created_at DESC";
+        var result = new List<BookmarkEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            result.Add(new BookmarkEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetInt64(3)));
+        return result;
+    }
+
+    public bool IsBookmarked(string url)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM bookmarks WHERE url = $u LIMIT 1";
+        cmd.Parameters.AddWithValue("$u", url);
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    /// <summary>Возвращает true, если закладка добавлена, false — если удалена.</summary>
+    public bool ToggleBookmark(string url, string title)
+    {
+        using var db = Open();
+        if (IsBookmarked(url))
+        {
+            using var del = db.CreateCommand();
+            del.CommandText = "DELETE FROM bookmarks WHERE url = $u";
+            del.Parameters.AddWithValue("$u", url);
+            del.ExecuteNonQuery();
+            return false;
+        }
+
+        using var add = db.CreateCommand();
+        add.CommandText = "INSERT INTO bookmarks(url, title, created_at) VALUES($u, $t, $ts)";
+        add.Parameters.AddWithValue("$u", url);
+        add.Parameters.AddWithValue("$t", title ?? "");
+        add.Parameters.AddWithValue("$ts", Now());
+        add.ExecuteNonQuery();
+        return true;
+    }
+
+    public void AddBookmark(string url, string title)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO bookmarks(url, title, created_at) VALUES($u, $t, $ts)
+            ON CONFLICT(url) DO UPDATE SET title = excluded.title
+            """;
+        cmd.Parameters.AddWithValue("$u", url);
+        cmd.Parameters.AddWithValue("$t", title ?? "");
+        cmd.Parameters.AddWithValue("$ts", Now());
+        cmd.ExecuteNonQuery();
+    }
+
+    public void RemoveBookmark(long id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM bookmarks WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    // ---------- недавно закрытые вкладки ----------
+
+    public void AddClosedTab(string url, string title)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO recently_closed(url, title, closed_at) VALUES($u, $t, $ts);
+            DELETE FROM recently_closed WHERE id NOT IN (
+                SELECT id FROM recently_closed ORDER BY closed_at DESC, id DESC LIMIT 50);
+            """;
+        cmd.Parameters.AddWithValue("$u", url);
+        cmd.Parameters.AddWithValue("$t", title ?? "");
+        cmd.Parameters.AddWithValue("$ts", Now());
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<ClosedTabEntry> RecentlyClosed(int limit = 20)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, url, title, closed_at FROM recently_closed ORDER BY closed_at DESC, id DESC LIMIT $n";
+        cmd.Parameters.AddWithValue("$n", limit);
+        var result = new List<ClosedTabEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            result.Add(new ClosedTabEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetInt64(3)));
+        return result;
+    }
+
+    public void RemoveClosedTab(long id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM recently_closed WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void RemoveHistory(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM history WHERE url = $u";
+        cmd.Parameters.AddWithValue("$u", url);
+        cmd.ExecuteNonQuery();
+    }
+
+    // ---------- разрешения сайтов ----------
+
+    public bool? GetPermission(string origin, string kind)
+    {
+        if (string.IsNullOrWhiteSpace(origin) || string.IsNullOrWhiteSpace(kind)) return null;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT allowed FROM site_permissions WHERE origin = $o AND kind = $k LIMIT 1";
+        cmd.Parameters.AddWithValue("$o", origin.ToLowerInvariant());
+        cmd.Parameters.AddWithValue("$k", kind);
+        var value = cmd.ExecuteScalar();
+        return value is null ? null : Convert.ToInt64(value) != 0;
+    }
+
+    public void SetPermission(string origin, string kind, bool allowed)
+    {
+        if (string.IsNullOrWhiteSpace(origin) || string.IsNullOrWhiteSpace(kind)) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO site_permissions(origin, kind, allowed, updated_at) VALUES($o, $k, $a, $ts)
+            ON CONFLICT(origin, kind) DO UPDATE SET allowed = excluded.allowed, updated_at = excluded.updated_at;
+            """;
+        cmd.Parameters.AddWithValue("$o", origin.ToLowerInvariant());
+        cmd.Parameters.AddWithValue("$k", kind);
+        cmd.Parameters.AddWithValue("$a", allowed ? 1 : 0);
+        cmd.Parameters.AddWithValue("$ts", Now());
+        cmd.ExecuteNonQuery();
+    }
+
+    public void ClearPermissions()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM site_permissions";
+        cmd.ExecuteNonQuery();
+    }
+
+    public int PermissionCount()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM site_permissions";
+        return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+    }
+
+    // ---------- заметки / коллекции ----------
+
+    public IReadOnlyList<NoteEntry> Notes()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, url, title, body, created_at FROM notes ORDER BY created_at DESC, id DESC";
+        var result = new List<NoteEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            result.Add(new NoteEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
+                reader.GetString(3), reader.GetInt64(4)));
+        return result;
+    }
+
+    public long AddNote(string url, string title, string body)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "INSERT INTO notes(url, title, body, created_at) VALUES($u, $t, $b, $ts); SELECT last_insert_rowid();";
+        cmd.Parameters.AddWithValue("$u", url ?? "");
+        cmd.Parameters.AddWithValue("$t", title ?? "");
+        cmd.Parameters.AddWithValue("$b", body ?? "");
+        cmd.Parameters.AddWithValue("$ts", Now());
+        return (long)(cmd.ExecuteScalar() ?? 0L);
+    }
+
+    public void UpdateNote(long id, string title, string body)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "UPDATE notes SET title = $t, body = $b WHERE id = $id";
+        cmd.Parameters.AddWithValue("$t", title ?? "");
+        cmd.Parameters.AddWithValue("$b", body ?? "");
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void RemoveNote(long id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM notes WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    // ---------- загрузки ----------
+
+    public long AddDownload(string url, string path)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "INSERT INTO downloads(url, path, started_at) VALUES($u, $p, $ts); SELECT last_insert_rowid();";
+        cmd.Parameters.AddWithValue("$u", url ?? "");
+        cmd.Parameters.AddWithValue("$p", path ?? "");
+        cmd.Parameters.AddWithValue("$ts", Now());
+        return (long)(cmd.ExecuteScalar() ?? 0L);
+    }
+
+    public void UpdateDownload(long id, long received, long total, string state)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "UPDATE downloads SET received = $r, total = $t, state = $s WHERE id = $id";
+        cmd.Parameters.AddWithValue("$r", received);
+        cmd.Parameters.AddWithValue("$t", total);
+        cmd.Parameters.AddWithValue("$s", state);
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<DownloadEntry> Downloads()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, url, path, total, received, state, started_at FROM downloads ORDER BY started_at DESC LIMIT 100";
+        var result = new List<DownloadEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            result.Add(new DownloadEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
+                reader.GetInt64(3), reader.GetInt64(4), reader.GetString(5), reader.GetInt64(6)));
+        return result;
+    }
+
+    // ---------- настройки ----------
+
+    public string Get(string key, string fallback = "")
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT value FROM settings WHERE key = $k";
+        cmd.Parameters.AddWithValue("$k", key);
+        return cmd.ExecuteScalar() as string ?? fallback;
+    }
+
+    public void Set(string key, string value)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "INSERT INTO settings(key, value) VALUES($k, $v) ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+        cmd.Parameters.AddWithValue("$k", key);
+        cmd.Parameters.AddWithValue("$v", value ?? "");
+        cmd.ExecuteNonQuery();
+    }
+
+    // ---------- зум по сайту ----------
+
+    public double GetZoom(string origin)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT zoom FROM site_settings WHERE origin = $o";
+        cmd.Parameters.AddWithValue("$o", origin);
+        var value = cmd.ExecuteScalar();
+        return value is double d ? d : 1.0;
+    }
+
+    public void SetZoom(string origin, double zoom)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO site_settings(origin, zoom) VALUES($o, $z)
+            ON CONFLICT(origin) DO UPDATE SET zoom = excluded.zoom
+            """;
+        cmd.Parameters.AddWithValue("$o", origin);
+        cmd.Parameters.AddWithValue("$z", zoom);
+        cmd.ExecuteNonQuery();
+    }
+
+    // ---------- блокировщик ----------
+
+    public bool IsAllowedHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM blocker_allow WHERE host = $h LIMIT 1";
+        cmd.Parameters.AddWithValue("$h", host.ToLowerInvariant());
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    public void SetAllowedHost(string host, bool allowed)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        if (allowed)
+        {
+            cmd.CommandText = "INSERT INTO blocker_allow(host, added_at) VALUES($h, $ts) ON CONFLICT(host) DO NOTHING";
+            cmd.Parameters.AddWithValue("$ts", Now());
+        }
+        else
+        {
+            cmd.CommandText = "DELETE FROM blocker_allow WHERE host = $h";
+        }
+        cmd.Parameters.AddWithValue("$h", host.ToLowerInvariant());
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<string> AllowedHosts()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT host FROM blocker_allow ORDER BY host";
+        var result = new List<string>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read()) result.Add(reader.GetString(0));
+        return result;
+    }
+
+    public static string FormatTime(long unixSeconds) =>
+        DateTimeOffset.FromUnixTimeSeconds(unixSeconds).ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.GetCultureInfo("ru-RU"));
+}

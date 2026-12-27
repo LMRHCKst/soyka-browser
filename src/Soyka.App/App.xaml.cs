@@ -1,0 +1,184 @@
+using System.IO;
+using System.IO.Pipes;
+using System.Security.Cryptography;
+using System.Windows;
+using Microsoft.Web.WebView2.Core;
+using Soyka.Core.Data;
+
+namespace Soyka;
+
+public partial class App : Application
+{
+    /// <summary>Общий каталог всех профилей: %LOCALAPPDATA%\Soyka.</summary>
+    public const string Version = "1.0";
+    public const string VersionName = "Стая";
+    public const string VersionLine = Version + " «" + VersionName + "»";
+
+    public static string BaseRoot { get; private set; } = "";
+    /// <summary>Каталог текущего профиля (данные, сессия, база, кэш фильтров).</summary>
+    public static string Root { get; private set; } = "";
+    public static string ProfileId { get; private set; } = ProfileManager.DefaultId;
+    public static string ProfileName { get; private set; } = ProfileManager.DefaultName;
+    public static string LogPath { get; private set; } = "";
+    public static CoreWebView2Environment? WebEnvironment { get; private set; }
+    public static MainWindow? Instance { get; private set; }
+    /// <summary>Писать полные URL в отладочный журнал (по умолчанию только домен).</summary>
+    public static bool LogUrls { get; set; }
+    /// <summary>Отправлять DNT и Sec-GPC вместе с запросами.</summary>
+    public static bool SendPrivacySignals { get; set; } = true;
+
+    private static string MutexName => ProfileId == ProfileManager.DefaultId
+        ? "SoykaBrowserInstance_v1"
+        : "SoykaBrowserInstance_v1_" + ProfileId;
+
+    private static string PipeName => ProfileId == ProfileManager.DefaultId
+        ? "SoykaBrowserPipe_v1"
+        : "SoykaBrowserPipe_v1_" + ProfileId;
+
+    private static Mutex? _instanceMutex;
+
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        BaseRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Soyka");
+        Directory.CreateDirectory(BaseRoot);
+
+        var requestedProfile = ProfileArgument(e.Args);
+        if (string.IsNullOrWhiteSpace(requestedProfile))
+        {
+            ProfileId = ProfileManager.DefaultId;
+            ProfileName = ProfileManager.DefaultName;
+            Root = BaseRoot;
+        }
+        else
+        {
+            var profile = ProfileManager.GetOrCreate(BaseRoot, requestedProfile);
+            ProfileId = profile.Id;
+            ProfileName = profile.Name;
+            Root = profile.Root;
+        }
+
+        Directory.CreateDirectory(Root);
+        Directory.CreateDirectory(Path.Combine(Root, "logs"));
+        LogPath = Path.Combine(Root, "logs", "soyka.log");
+
+        _instanceMutex = new Mutex(true, MutexName, out var createdNew);
+        if (!createdNew)
+        {
+            ForwardToRunningInstance(e.Args);
+            Shutdown(0);
+            return;
+        }
+
+        Log($"start {DateTime.Now:HH:mm:ss.fff} profile={ProfileId} ({ProfileName}) root={Root}");
+
+        try
+        {
+            var options = new CoreWebView2EnvironmentOptions
+            {
+                AdditionalBrowserArguments = "--disable-features=WebContentsForceDark",
+                Language = "ru-RU",
+            };
+            WebEnvironment = await CoreWebView2Environment.CreateAsync(
+                browserExecutableFolder: null,
+                userDataFolder: Path.Combine(Root, "profile"),
+                options: options);
+            Log("webview2 " + WebEnvironment.BrowserVersionString);
+        }
+        catch (Exception ex)
+        {
+            Log("webview2 init failed: " + ex);
+            MessageBox.Show("Не удалось поднять WebView2:\n" + ex.Message, "Soyka");
+            Shutdown(1);
+            return;
+        }
+
+        base.OnStartup(e);
+
+        var window = new MainWindow();
+        Instance = window;
+        window.Show();
+        StartPipeServer();
+
+        var debugIndex = Array.IndexOf(e.Args, "--debug-port");
+        if (debugIndex >= 0 && debugIndex + 1 < e.Args.Length && int.TryParse(e.Args[debugIndex + 1], out var debugPort))
+        {
+            var debugToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            Log("debug token: " + debugToken);
+            new DebugServer(window, debugPort, debugToken).Start();
+        }
+    }
+
+    private static string? ProfileArgument(string[] args)
+    {
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.Equals(arg, "--profile", StringComparison.OrdinalIgnoreCase))
+                return i + 1 < args.Length ? args[i + 1] : null;
+            if (arg.StartsWith("--profile=", StringComparison.OrdinalIgnoreCase))
+                return arg["--profile=".Length..];
+        }
+        return null;
+    }
+
+    private static void ForwardToRunningInstance(string[] args)
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
+            client.Connect(900);
+
+            using var writer = new StreamWriter(client) { AutoFlush = true };
+            var url = args.FirstOrDefault(a => Uri.TryCreate(a, UriKind.Absolute, out var uri)
+                                               && uri.Scheme is "http" or "https" or "file");
+            writer.WriteLine(url ?? "activate");
+        }
+        catch
+        {
+            // работающий экземпляр не ответил — второй просто закроется
+        }
+    }
+
+    private static void StartPipeServer() => _ = Task.Run(async () =>
+    {
+        while (true)
+        {
+            try
+            {
+                await using var server = new NamedPipeServerStream(PipeName, PipeDirection.In, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                await server.WaitForConnectionAsync();
+
+                using var reader = new StreamReader(server);
+                var line = await reader.ReadLineAsync();
+                if (string.IsNullOrWhiteSpace(line)) continue;
+
+                Application.Current?.Dispatcher.Invoke(() =>
+                {
+                    var window = Instance;
+                    if (window is null) return;
+
+                    if (line == "activate") window.ActivateExisting();
+                    else window.OpenExternalUrl(line);
+                });
+            }
+            catch
+            {
+                await Task.Delay(500);
+            }
+        }
+    });
+
+    public static void Log(string message)
+    {
+        try
+        {
+            File.AppendAllText(LogPath, $"{DateTime.Now:HH:mm:ss.fff} {message}\r\n");
+        }
+        catch
+        {
+        }
+    }
+}
