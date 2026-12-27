@@ -1486,7 +1486,7 @@ public partial class MainWindow : Window
     private void ShowAbout()
     {
         MessageBox.Show(
-            $"Сойка {App.VersionLine} — личный браузер.\n\n" +
+            $"Сойка {App.Version} — личный браузер.\n\n" +
             $"Движок страниц: WebView2 {App.WebEnvironment?.BrowserVersionString}\n" +
             $"Движок фильтров: {(_native is { Loaded: true } ? "adblock-rust" : "C#")}\n" +
             $"Правил блокировки: {_blocker.BlockRuleCount}, косметических: {_blocker.CosmeticCount}\n" +

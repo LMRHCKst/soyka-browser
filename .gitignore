@@ -20,3 +20,7 @@ docs/screenshots/
 *.log
 *.tmp
 *.cache
+
+# Внутренние рабочие заметки
+PLAN.md
+TODO.md

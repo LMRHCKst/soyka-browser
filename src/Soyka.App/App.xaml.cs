@@ -11,8 +11,6 @@ public partial class App : Application
 {
     /// <summary>Общий каталог всех профилей: %LOCALAPPDATA%\Soyka.</summary>
     public const string Version = "1.0";
-    public const string VersionName = "Стая";
-    public const string VersionLine = Version + " «" + VersionName + "»";
 
     public static string BaseRoot { get; private set; } = "";
     /// <summary>Каталог текущего профиля (данные, сессия, база, кэш фильтров).</summary>
