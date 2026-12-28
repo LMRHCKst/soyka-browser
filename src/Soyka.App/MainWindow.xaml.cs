@@ -17,8 +17,10 @@ using Soyka.Browser;
 using Soyka.Core.Data;
 using Soyka.Core.Filtering;
 using Soyka.Core.Search;
+using Soyka.Core.Security;
 using Soyka.Infrastructure;
 using Soyka.Models;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Soyka.Services;
 using Soyka.Tabs;
@@ -75,6 +77,7 @@ public partial class MainWindow : Window
     private bool _isFullscreen;
     private WindowState _stateBeforeFullscreen = WindowState.Normal;
     private PanelKind _panel = PanelKind.None;
+    private bool _suppressSideSearch;
     private BlockerMode _blockerMode = BlockerMode.Domains;
     private NativeFilterEngine? _native;
     private bool _tabsCollapsed;
@@ -89,6 +92,8 @@ public partial class MainWindow : Window
         History,
         Downloads,
         Notes,
+        Reading,
+        Tabs,
         Blocked,
     }
 
@@ -143,6 +148,14 @@ public partial class MainWindow : Window
         _ws.DownloadsChanged += () =>
         {
             if (_panel == PanelKind.Downloads) FillPanel(PanelKind.Downloads);
+        };
+        _ws.TabsChanged += () =>
+        {
+            if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+        };
+        _ws.ActiveChanged += _ =>
+        {
+            if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
         };
         _ws.Native = _native;
         _ws.LastTabClosed += UpdateChrome;
@@ -337,6 +350,11 @@ public partial class MainWindow : Window
                     if (File.Exists(sessionFile)) File.Delete(sessionFile);
                 }
                 catch { }
+            }
+            if (_store.Get("privacy.clear_on_exit", "0") == "1")
+            {
+                try { File.WriteAllText(Path.Combine(App.Root, "clear_on_exit.flag"), "1"); }
+                catch (Exception ex) { App.Log("clear_on_exit flag: " + ex.Message); }
             }
             SaveBounds();
             _ws.Shutdown();
@@ -802,6 +820,72 @@ public partial class MainWindow : Window
         }
     }
 
+    private async Task OpenReadingItemAsync(long id)
+    {
+        var saved = _store.ReadingItem(id);
+        if (saved is null)
+        {
+            UpdateStatus("Сохранённая статья не найдена");
+            return;
+        }
+        if (!Workspace.IsSafeRemoteNavigationUrl(saved.Url))
+        {
+            UpdateStatus("У сохранённой статьи недопустимый адрес");
+            return;
+        }
+
+        await _ws.OpenReaderAsync(saved.Title, saved.Html, saved.Url);
+        UpdateStatus("Статья открыта из чтения");
+    }
+
+    private async Task SaveCurrentToReadingAsync()
+    {
+        var tab = _ws.Active;
+        if (tab?.Core is null)
+        {
+            UpdateStatus("Нет активной страницы");
+            return;
+        }
+        if (tab.Url.StartsWith(Workspace.ReaderUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            UpdateStatus("Откройте исходную статью, чтобы сохранить её в чтение");
+            return;
+        }
+
+        try
+        {
+            UpdateStatus("Сохраняю статью в чтение…");
+            var result = await ReaderService.ExtractAsync(tab.Core);
+            if (!result.Ok)
+            {
+                UpdateStatus("Не удалось сохранить в чтение: " + result.Reason);
+                return;
+            }
+            if (!Workspace.IsSafeRemoteNavigationUrl(result.Source))
+            {
+                UpdateStatus("Не удалось сохранить: недопустимый адрес статьи");
+                return;
+            }
+
+            _store.SaveReadingItem(result.Source, result.Title, result.Html, MakeExcerpt(result.Html));
+            UpdateStatus("Статья сохранена в чтение");
+            if (_panel == PanelKind.Reading) FillPanel(PanelKind.Reading);
+        }
+        catch (Exception ex)
+        {
+            UpdateStatus("Не удалось сохранить в чтение: " + ex.Message);
+        }
+    }
+
+    private static string MakeExcerpt(string html)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return "";
+        var text = Regex.Replace(html, "<[^>]+>", " ", RegexOptions.Singleline);
+        text = System.Net.WebUtility.HtmlDecode(text);
+        text = Regex.Replace(text, @"\s+", " ").Trim();
+        return text.Length > 220 ? text[..220] + "…" : text;
+    }
+
     private void ToggleSplit()
     {
         if (!_ws.ToggleSplit())
@@ -897,6 +981,22 @@ public partial class MainWindow : Window
                 .ToList();
             if (sameSite.Count > 0)
             {
+                var groupColor = tab.HasGroup ? tab.GroupColor : TabModel.GroupColorPalette[3];
+                var groupName = GroupPaletteNames
+                    .FirstOrDefault(g => string.Equals(g.Hex, groupColor, StringComparison.OrdinalIgnoreCase)).Name ?? "голубая";
+                var gather = new MenuItem
+                {
+                    Header = $"Собрать вкладки сайта в стаю ({sameSite.Count + 1}) — {groupName}",
+                    Icon = "\uE735",
+                };
+                gather.Click += (_, _) =>
+                {
+                    tab.GroupColor = groupColor;
+                    foreach (var other in sameSite) other.GroupColor = groupColor;
+                    UpdateChrome();
+                };
+                menu.Items.Add(gather);
+
                 var closeSite = new MenuItem
                 {
                     Header = $"Закрыть другие вкладки сайта {siteHost} ({sameSite.Count})",
@@ -995,6 +1095,10 @@ public partial class MainWindow : Window
 
     private void SideNotes_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.Notes);
 
+    private void SideTabs_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.Tabs);
+
+    private void SideReading_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.Reading);
+
     private void SideAddNote_Click(object sender, RoutedEventArgs e)
     {
         var tab = _ws.Active;
@@ -1013,6 +1117,7 @@ public partial class MainWindow : Window
 
     private void ShowPanel(PanelKind kind)
     {
+        var switching = _panel != kind;
         _panel = kind;
         SidePanel.Visibility = Visibility.Visible;
         SideTitle.Text = kind switch
@@ -1021,10 +1126,94 @@ public partial class MainWindow : Window
             PanelKind.History => "История",
             PanelKind.Downloads => "Загрузки",
             PanelKind.Notes => "Заметки",
+            PanelKind.Reading => "Чтение",
+            PanelKind.Tabs => "Вкладки и стаи",
             PanelKind.Blocked => "Заблокировано на странице",
             _ => "Панель",
         };
+        if (switching && SideSearchBox.Text.Length > 0)
+        {
+            _suppressSideSearch = true;
+            SideSearchBox.Text = "";
+            _suppressSideSearch = false;
+        }
+        SideSearchHint.Visibility = SideSearchBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        SideActionsRow.Visibility = kind is PanelKind.History or PanelKind.Downloads or PanelKind.Bookmarks
+            or PanelKind.Tabs or PanelKind.Reading
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        SideActionButton.Content = kind switch
+        {
+            PanelKind.History => "Очистить историю",
+            PanelKind.Downloads => "Очистить список",
+            PanelKind.Bookmarks => "Импорт из HTML…",
+            PanelKind.Tabs => "Усыпить фоновые",
+            PanelKind.Reading => "Очистить чтение",
+            _ => "",
+        };
         FillPanel(kind);
+    }
+
+    private void SideActionButton_Click(object sender, RoutedEventArgs e)
+    {
+        switch (_panel)
+        {
+            case PanelKind.Bookmarks:
+                ImportBookmarks();
+                break;
+            case PanelKind.History:
+                if (MessageBox.Show("Удалить всю историю?", "Сойка", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
+                    return;
+                _store.ClearHistory();
+                FillPanel(PanelKind.History);
+                UpdateStatus("История очищена");
+                break;
+            case PanelKind.Downloads:
+                if (MessageBox.Show(
+                        "Очистить список загрузок? Скачанные файлы на диске останутся.",
+                        "Сойка", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
+                    return;
+                _store.ClearDownloads();
+                FillPanel(PanelKind.Downloads);
+                UpdateStatus("Список загрузок очищен");
+                break;
+            case PanelKind.Tabs:
+                SleepBackgroundTabs();
+                break;
+            case PanelKind.Reading:
+                if (MessageBox.Show("Очистить библиотеку чтения? Сохранённые статьи будут удалены.",
+                        "Сойка", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
+                    return;
+                _store.ClearReadingItems();
+                FillPanel(PanelKind.Reading);
+                UpdateStatus("Библиотека чтения очищена");
+                break;
+        }
+    }
+
+    private void SleepBackgroundTabs()
+    {
+        var slept = 0;
+        foreach (var tab in _ws.Tabs.ToList())
+        {
+            if (tab.IsSleeping || tab.IsPinned || tab.IsActive) continue;
+            _ws.Sleep(tab);
+            if (tab.IsSleeping) slept++;
+        }
+
+        UpdateChrome();
+        if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+        UpdateStatus(slept > 0
+            ? $"Усыплено фоновых вкладок: {slept}"
+            : "Нечего усыплять: фоновые вкладки уже спят или закреплены");
+    }
+
+    private void SideSearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (SideSearchHint is not null)
+            SideSearchHint.Visibility = string.IsNullOrEmpty(SideSearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+        if (_suppressSideSearch || _panel == PanelKind.None) return;
+        FillPanel(_panel);
     }
 
     private void HidePanel()
@@ -1069,6 +1258,48 @@ public partial class MainWindow : Window
                 }
                 break;
 
+            case PanelKind.Reading:
+                foreach (var saved in _store.ReadingItems())
+                {
+                    var readingTitle = string.IsNullOrWhiteSpace(saved.Title) ? ShortUrl(saved.Url) : saved.Title;
+                    var readingExcerpt = saved.Excerpt.Length > 70 ? saved.Excerpt[..70] + "…" : saved.Excerpt;
+                    var readingSubtitle = Store.FormatTime(saved.CreatedAt)
+                                          + (readingExcerpt.Length > 0 ? " · " + readingExcerpt : "");
+                    _panelItems.Add(new PanelItem(readingTitle, readingSubtitle, saved.Url, "\uE7BC", saved.Id, "reading"));
+                }
+                break;
+
+            case PanelKind.Tabs:
+                var groups = _ws.Tabs
+                    .Where(t => t.HasGroup)
+                    .GroupBy(t => t.GroupColor, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(g => Array.FindIndex(TabModel.GroupColorPalette,
+                        c => string.Equals(c, g.Key, StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+                foreach (var group in groups)
+                {
+                    var groupTabs = group.ToList();
+                    _panelItems.Add(new PanelItem(
+                        $"Стая «{GroupName(group.Key)}» · {groupTabs.Count} {TabWord(groupTabs.Count)}",
+                        "Двойной клик — к первой вкладке; правой — усыпить, снять или закрыть",
+                        "", "\uE735", 0, "group:" + group.Key));
+                }
+
+                foreach (var tab in _ws.Tabs)
+                {
+                    var parts = new List<string>();
+                    if (tab.IsActive) parts.Add("активная");
+                    if (tab.IsPinned) parts.Add("закреплена");
+                    if (tab.IsSleeping) parts.Add("спит");
+                    if (tab.HasGroup) parts.Add("стая: " + GroupName(tab.GroupColor));
+                    var tabUrlPart = ShortUrl(tab.Url);
+                    if (!string.IsNullOrWhiteSpace(tabUrlPart)) parts.Add(tabUrlPart);
+                    _panelItems.Add(new PanelItem(
+                        string.IsNullOrWhiteSpace(tab.Title) ? ShortUrl(tab.Url) : tab.Title,
+                        string.Join(" · ", parts), tab.Url, "\uE7C4", 0, "tab:" + tab.Id));
+                }
+                break;
+
             case PanelKind.Blocked:
                 var activeTab = _ws.Active;
                 if (activeTab is not null)
@@ -1098,15 +1329,85 @@ public partial class MainWindow : Window
                 break;
         }
 
+        var query = (SideSearchBox?.Text ?? "").Trim();
+        if (query.Length > 0)
+        {
+            for (var i = _panelItems.Count - 1; i >= 0; i--)
+            {
+                var item = _panelItems[i];
+                var matches = item.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
+                              || item.Subtitle.Contains(query, StringComparison.OrdinalIgnoreCase)
+                              || item.Url.Contains(query, StringComparison.OrdinalIgnoreCase);
+                if (!matches) _panelItems.RemoveAt(i);
+            }
+        }
+
+        var visibleCount = _panelItems.Count;
         if (_panelItems.Count == 0)
         {
             _panelItems.Add(new PanelItem("Пусто", "Пока ничего нет", "", "\uE946"));
         }
+
+        if (SideCountText is not null)
+        {
+            var count = _panel == PanelKind.Tabs
+                ? _panelItems.Count(i => i.State.StartsWith("tab:", StringComparison.Ordinal))
+                : visibleCount;
+            var word = _panel == PanelKind.Tabs ? TabWord(count)
+                : _panel == PanelKind.Reading ? ArticleWord(count)
+                : RecordWord(count);
+            SideCountText.Text = count == 0 ? "Пусто" : $"{count} {word}";
+        }
+    }
+
+    private static string ArticleWord(int count)
+    {
+        var n = Math.Abs(count) % 100;
+        if (n is >= 11 and <= 14) return "статей";
+        return (n % 10) switch
+        {
+            1 => "статья",
+            2 or 3 or 4 => "статьи",
+            _ => "статей",
+        };
+    }
+
+    private static string RecordWord(int count)
+    {
+        var n = Math.Abs(count) % 100;
+        if (n is >= 11 and <= 14) return "записей";
+        return (n % 10) switch
+        {
+            1 => "запись",
+            2 or 3 or 4 => "записи",
+            _ => "записей",
+        };
     }
 
     private void SideList_DoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (SideList.SelectedItem is not PanelItem item) return;
+
+        if (_panel == PanelKind.Tabs)
+        {
+            if (item.State.StartsWith("group:", StringComparison.Ordinal))
+            {
+                ActivateFirstInGroup(item.State["group:".Length..]);
+                return;
+            }
+            if (item.State.StartsWith("tab:", StringComparison.Ordinal))
+            {
+                ActivateTabById(item.State["tab:".Length..]);
+                return;
+            }
+            return;
+        }
+
+        if (_panel == PanelKind.Reading && item.State == "reading")
+        {
+            _ = OpenReadingItemAsync(item.Id);
+            return;
+        }
 
         if (_panel == PanelKind.Notes)
         {
@@ -1127,12 +1428,34 @@ public partial class MainWindow : Window
         if (_panel == PanelKind.Downloads)
         {
             if (File.Exists(item.Url))
-                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{item.Url}\"") { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(item.Url) { UseShellExecute = true });
+            else
+                UpdateStatus("Файл уже удалён с диска");
             return;
         }
 
         _ = _ws.NewTabAsync(item.Url);
     }
+
+    private void ActivateTabById(string id)
+    {
+        var tab = _ws.Tabs.FirstOrDefault(t => t.Id == id);
+        if (tab is not null) _ws.Activate(tab);
+    }
+
+    private void ActivateFirstInGroup(string color)
+    {
+        var tab = _ws.Tabs.FirstOrDefault(t => string.Equals(t.GroupColor, color, StringComparison.OrdinalIgnoreCase));
+        if (tab is null)
+        {
+            UpdateStatus("В этой стае больше нет вкладок");
+            return;
+        }
+        _ws.Activate(tab);
+    }
+
+    private static string GroupName(string hex) =>
+        GroupPaletteNames.FirstOrDefault(g => string.Equals(g.Hex, hex, StringComparison.OrdinalIgnoreCase)).Name ?? "без цвета";
 
     private void EditNote(long id)
     {
@@ -1150,6 +1473,154 @@ public partial class MainWindow : Window
     private void SideList_PreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {
         if ((e.OriginalSource as FrameworkElement)?.DataContext is not PanelItem item) return;
+
+        if (_panel == PanelKind.Tabs)
+        {
+            if (item.State.StartsWith("group:", StringComparison.Ordinal))
+            {
+                var hex = item.State["group:".Length..];
+                var groupTabs = _ws.Tabs
+                    .Where(t => string.Equals(t.GroupColor, hex, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (groupTabs.Count == 0) return;
+
+                var groupName = GroupName(hex);
+                var groupMenu = new ContextMenu { PlacementTarget = SideList, Placement = PlacementMode.MousePoint };
+                groupMenu.Items.Add(SimpleItem("Перейти к первой вкладке", "\uE8A7", () => ActivateFirstInGroup(hex)));
+                groupMenu.Items.Add(SimpleItem("Усыпить вкладки стаи", "\uE823", () =>
+                {
+                    var slept = 0;
+                    foreach (var tab in groupTabs.ToList())
+                    {
+                        if (tab.IsSleeping || tab.IsPinned || tab.IsActive) continue;
+                        _ws.Sleep(tab);
+                        if (tab.IsSleeping) slept++;
+                    }
+                    UpdateChrome();
+                    if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+                    UpdateStatus(slept > 0
+                        ? $"Усыплено вкладок стаи «{groupName}»: {slept}"
+                        : $"В стае «{groupName}» нечего усыплять");
+                }));
+                groupMenu.Items.Add(SimpleItem("Снять стаю (оставить вкладки)", "\uE894", () =>
+                {
+                    foreach (var tab in groupTabs.ToList()) tab.GroupColor = "";
+                    UpdateChrome();
+                    if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+                    UpdateStatus($"Стая «{groupName}» снята");
+                }));
+                groupMenu.Items.Add(new Separator());
+                groupMenu.Items.Add(SimpleItem(
+                    $"Закрыть стаю ({groupTabs.Count} {TabWord(groupTabs.Count)})", "\uE74D", () =>
+                {
+                    if (MessageBox.Show(
+                            $"Закрыть все вкладки стаи «{groupName}» ({groupTabs.Count})?",
+                            "Сойка", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
+                        return;
+                    foreach (var tab in groupTabs.ToList())
+                    {
+                        if (_ws.Tabs.Contains(tab)) CloseTab(tab);
+                    }
+                    if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+                    UpdateStatus($"Стая «{groupName}» закрыта");
+                }));
+                groupMenu.IsOpen = true;
+                e.Handled = true;
+                return;
+            }
+
+            if (item.State.StartsWith("tab:", StringComparison.Ordinal))
+            {
+                var tab = _ws.Tabs.FirstOrDefault(t => t.Id == item.State["tab:".Length..]);
+                if (tab is null) return;
+
+                var tabMenu = new ContextMenu { PlacementTarget = SideList, Placement = PlacementMode.MousePoint };
+                tabMenu.Items.Add(SimpleItem("Перейти к вкладке", "\uE8A7", () =>
+                {
+                    _ws.Activate(tab);
+                    if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+                }));
+                tabMenu.Items.Add(SimpleItem(tab.IsPinned ? "Открепить вкладку" : "Закрепить вкладку", "\uE840", () =>
+                {
+                    tab.IsPinned = !tab.IsPinned;
+                    UpdateChrome();
+                    if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+                }));
+
+                var sleepItem = new MenuItem
+                {
+                    Header = "Усыпить вкладку",
+                    Icon = "\uE823",
+                    IsEnabled = !tab.IsPinned && !tab.IsActive && !tab.IsSleeping,
+                };
+                sleepItem.Click += (_, _) =>
+                {
+                    _ws.Sleep(tab);
+                    UpdateChrome();
+                    if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+                };
+                tabMenu.Items.Add(sleepItem);
+
+                if (!string.IsNullOrWhiteSpace(tab.Url))
+                {
+                    tabMenu.Items.Add(SimpleItem("Копировать адрес", "\uE8C8", () =>
+                    {
+                        Clipboard.SetText(tab.Url);
+                        UpdateStatus("Адрес скопирован");
+                    }));
+                }
+
+                if (tab.HasGroup)
+                {
+                    var groupName = GroupName(tab.GroupColor);
+                    tabMenu.Items.Add(SimpleItem($"Убрать из стаи «{groupName}»", "\uE711", () =>
+                    {
+                        tab.GroupColor = "";
+                        UpdateChrome();
+                        if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+                    }));
+                }
+
+                tabMenu.Items.Add(new Separator());
+                tabMenu.Items.Add(SimpleItem("Закрыть вкладку", "\uE74D", () =>
+                {
+                    CloseTab(tab);
+                    if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
+                }));
+                tabMenu.IsOpen = true;
+                e.Handled = true;
+            }
+            return;
+        }
+
+        if (_panel == PanelKind.Reading && item.State == "reading")
+        {
+            var saved = _store.ReadingItem(item.Id);
+            if (saved is null) return;
+
+            var readingMenu = new ContextMenu { PlacementTarget = SideList, Placement = PlacementMode.MousePoint };
+            readingMenu.Items.Add(SimpleItem("Открыть в читалке", "\uE7BC", () => _ = OpenReadingItemAsync(saved.Id)));
+            if (Workspace.IsSafeRemoteNavigationUrl(saved.Url))
+                readingMenu.Items.Add(SimpleItem("Открыть исходную страницу", "\uE8A7", () => _ = _ws.NewTabAsync(saved.Url)));
+            if (!string.IsNullOrWhiteSpace(saved.Url))
+            {
+                readingMenu.Items.Add(SimpleItem("Копировать адрес", "\uE8C8", () =>
+                {
+                    Clipboard.SetText(saved.Url);
+                    UpdateStatus("Адрес скопирован");
+                }));
+            }
+            readingMenu.Items.Add(new Separator());
+            readingMenu.Items.Add(SimpleItem("Удалить из чтения", "\uE74D", () =>
+            {
+                _store.RemoveReadingItem(saved.Id);
+                UpdateStatus("Статья удалена из чтения");
+                FillPanel(PanelKind.Reading);
+            }));
+            readingMenu.IsOpen = true;
+            e.Handled = true;
+            return;
+        }
 
         if (_panel == PanelKind.Notes && item.State == "note")
         {
@@ -1237,6 +1708,77 @@ public partial class MainWindow : Window
                 FillPanel(PanelKind.History);
             }));
 
+            if (Uri.TryCreate(item.Url, UriKind.Absolute, out var historyUri)
+                && historyUri.Scheme is "http" or "https"
+                && !string.IsNullOrWhiteSpace(historyUri.Host))
+            {
+                var host = historyUri.Host;
+                menu.Items.Add(SimpleItem($"Удалить все записи сайта {host}", "\uE74D", () =>
+                {
+                    var removed = _store.RemoveHistorySite(host);
+                    UpdateStatus($"Удалено записей сайта {host}: {removed}");
+                    FillPanel(PanelKind.History);
+                }));
+            }
+
+            menu.IsOpen = true;
+            e.Handled = true;
+            return;
+        }
+
+        if (_panel == PanelKind.Downloads && item.Id > 0)
+        {
+            var download = _store.Downloads().FirstOrDefault(d => d.Id == item.Id);
+            if (download is null) return;
+
+            var menu = new ContextMenu { PlacementTarget = SideList, Placement = PlacementMode.MousePoint };
+            var exists = File.Exists(download.Path) && !Directory.Exists(download.Path);
+
+            var open = new MenuItem { Header = "Открыть файл", Icon = "\uE8A7", IsEnabled = exists };
+            open.Click += (_, _) =>
+            {
+                if (!File.Exists(download.Path)) return;
+                try { Process.Start(new ProcessStartInfo(download.Path) { UseShellExecute = true }); }
+                catch (Exception ex) { UpdateStatus("Не удалось открыть файл: " + ex.Message); }
+            };
+            menu.Items.Add(open);
+
+            var folder = new MenuItem { Header = "Показать в папке", Icon = "\uE8B7", IsEnabled = exists };
+            folder.Click += (_, _) =>
+            {
+                if (!File.Exists(download.Path))
+                {
+                    UpdateStatus("Файл уже удалён с диска");
+                    return;
+                }
+                try
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{download.Path}\"")
+                    {
+                        UseShellExecute = true,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    UpdateStatus("Не удалось открыть папку: " + ex.Message);
+                }
+            };
+            menu.Items.Add(folder);
+
+            menu.Items.Add(SimpleItem("Копировать ссылку", "\uE8C8", () =>
+            {
+                if (string.IsNullOrWhiteSpace(download.Url)) return;
+                Clipboard.SetText(download.Url);
+                UpdateStatus("Ссылка на скачивание скопирована");
+            }));
+            menu.Items.Add(new Separator());
+            menu.Items.Add(SimpleItem("Удалить запись", "\uE74D", () =>
+            {
+                _store.RemoveDownload(download.Id);
+                UpdateStatus("Запись о загрузке удалена");
+                FillPanel(PanelKind.Downloads);
+            }));
+
             menu.IsOpen = true;
             e.Handled = true;
         }
@@ -1298,13 +1840,17 @@ public partial class MainWindow : Window
         menu.Items.Add(Item("Закладки", "\uE734", () => ShowPanel(PanelKind.Bookmarks)));
         menu.Items.Add(Item("Загрузки", "\uE896", () => ShowPanel(PanelKind.Downloads)));
         menu.Items.Add(Item("Заметки", "\uE8A5", () => ShowPanel(PanelKind.Notes)));
+        menu.Items.Add(Item("Библиотека чтения", "\uE7BC", () => ShowPanel(PanelKind.Reading)));
+        menu.Items.Add(Item("Вкладки и стаи", "\uE7C4", () => ShowPanel(PanelKind.Tabs)));
         menu.Items.Add(Item("Добавить заметку…", "\uE70B", () => SideAddNote_Click(this, new RoutedEventArgs())));
+        menu.Items.Add(Item("Сохранить окно как пространство…", "\uE8B7", () => _ = SaveWorkspaceAsync()));
         menu.Items.Add(Item("Настройки", "\uE713", OpenSettings));
         menu.Items.Add(new Separator());
         menu.Items.Add(Item("Импорт закладок из HTML…", "\uE8B5", ImportBookmarks));
         menu.Items.Add(Item("Обновить фильтры", "\uE895", () => _ = UpdateFiltersAsync()));
         menu.Items.Add(new Separator());
         menu.Items.Add(Item("Режим чтения", "\uE7BC", OpenReader));
+        menu.Items.Add(Item("Сохранить статью в чтение", "\uE74E", () => _ = SaveCurrentToReadingAsync()));
         menu.Items.Add(Item("Разделить экран", "\uE89F", ToggleSplit));
         menu.Items.Add(Item("Найти на странице", "\uE721", ShowFind));
         menu.Items.Add(Item("Скриншот страницы", "\uE722", () => _ = TakeScreenshotAsync()));
@@ -1568,7 +2114,7 @@ public partial class MainWindow : Window
             if (target.HasLinkUri && !string.IsNullOrWhiteSpace(target.LinkUri))
             {
                 var link = target.LinkUri!;
-                menu.Items.Add(Item("Открыть ссылку в новой вкладке", "\uE8A7", () => _ = _ws.NewTabAsync(link)));
+                menu.Items.Add(Item("Открыть ссылку в новой вкладке", "\uE8A7", () => OpenRemoteUrl(link)));
                 menu.Items.Add(Item("Копировать адрес ссылки", "\uE8C8", () =>
                 {
                     Clipboard.SetText(link);
@@ -1586,7 +2132,7 @@ public partial class MainWindow : Window
                 && target.HasSourceUri && !string.IsNullOrWhiteSpace(target.SourceUri))
             {
                 var source = target.SourceUri!;
-                menu.Items.Add(Item("Открыть картинку в новой вкладке", "\uE8A7", () => _ = _ws.NewTabAsync(source)));
+                menu.Items.Add(Item("Открыть картинку в новой вкладке", "\uE8A7", () => OpenRemoteUrl(source)));
                 menu.Items.Add(Item("Копировать адрес картинки", "\uE8C8", () =>
                 {
                     Clipboard.SetText(source);
@@ -1657,6 +2203,7 @@ public partial class MainWindow : Window
         _commands.Add(new CommandEntry("reopen-tab", "Вернуть закрытую вкладку", "Ctrl+Shift+T", "\uE7A7", ReopenTab));
         _commands.Add(new CommandEntry("bookmark", "В закладки", "Ctrl+D", "\uE734", ToggleBookmark));
         _commands.Add(new CommandEntry("reader", "Режим чтения", "Ctrl+Shift+R", "\uE7BC", OpenReader));
+        _commands.Add(new CommandEntry("save-reading", "Сохранить статью в чтение", "", "\uE74E", () => _ = SaveCurrentToReadingAsync()));
         _commands.Add(new CommandEntry("split", "Разделить экран", "Ctrl+Shift+E", "\uE89F", ToggleSplit));
         _commands.Add(new CommandEntry("find", "Найти на странице", "Ctrl+F", "\uE721", ShowFind));
         _commands.Add(new CommandEntry("screenshot", "Скриншот страницы", "Ctrl+Shift+S", "\uE722", () => _ = TakeScreenshotAsync()));
@@ -1666,7 +2213,11 @@ public partial class MainWindow : Window
         _commands.Add(new CommandEntry("bookmarks", "Закладки", "", "\uE734", () => ShowPanel(PanelKind.Bookmarks)));
         _commands.Add(new CommandEntry("downloads", "Загрузки", "Ctrl+J", "\uE896", () => ShowPanel(PanelKind.Downloads)));
         _commands.Add(new CommandEntry("notes", "Заметки", "", "\uE8A5", () => ShowPanel(PanelKind.Notes)));
+        _commands.Add(new CommandEntry("reading", "Библиотека чтения", "", "\uE7BC", () => ShowPanel(PanelKind.Reading)));
+        _commands.Add(new CommandEntry("tabs-panel", "Вкладки и стаи", "", "\uE7C4", () => ShowPanel(PanelKind.Tabs)));
+        _commands.Add(new CommandEntry("sleep-background", "Усыпить фоновые вкладки", "", "\uE823", SleepBackgroundTabs));
         _commands.Add(new CommandEntry("add-note", "Добавить заметку о странице", "", "\uE70B", () => SideAddNote_Click(this, new RoutedEventArgs())));
+        _commands.Add(new CommandEntry("save-workspace", "Сохранить окно как пространство", "", "\uE8B7", () => _ = SaveWorkspaceAsync()));
         _commands.Add(new CommandEntry("zoom-reset", "Масштаб 100%", "Ctrl+0", "\uE71E", () => _ = _ws.SetZoomAsync(1.0)));
         _commands.Add(new CommandEntry("fullscreen", "Полный экран", "F11", "\uE740", () => SetFullscreen(!_isFullscreen)));
         _commands.Add(new CommandEntry("devtools", "Инструменты разработчика", "F12", "\uE943", _ws.OpenDevTools));
@@ -1676,6 +2227,15 @@ public partial class MainWindow : Window
             {
                 _store.ClearHistory();
                 if (_panel == PanelKind.History) FillPanel(PanelKind.History);
+            }
+        }));
+        _commands.Add(new CommandEntry("clear-downloads", "Очистить список загрузок", "", "\uE74D", () =>
+        {
+            if (MessageBox.Show("Очистить список загрузок? Файлы на диске останутся.", "Сойка", MessageBoxButton.OKCancel) == MessageBoxResult.OK)
+            {
+                _store.ClearDownloads();
+                if (_panel == PanelKind.Downloads) FillPanel(PanelKind.Downloads);
+                UpdateStatus("Список загрузок очищен");
             }
         }));
         _commands.Add(new CommandEntry("settings", "Настройки", "", "\uE713", OpenSettings));
@@ -1702,6 +2262,125 @@ public partial class MainWindow : Window
         RebuildPalette(PaletteBox.Text, _paletteTabsOnly);
     }
 
+    private async Task SaveWorkspaceAsync()
+    {
+        var tabs = new List<WorkspaceTab>();
+        foreach (var tab in _ws.Tabs)
+        {
+            var url = string.IsNullOrWhiteSpace(tab.Url) && tab.IsSleeping ? tab.SleepingUrl : tab.Url;
+            if (!IsWebUrl(url)) continue;
+            tabs.Add(new WorkspaceTab(url!.Trim(), tab.Title ?? "", tab.IsPinned, tab.GroupColor ?? ""));
+        }
+
+        if (tabs.Count == 0)
+        {
+            UpdateStatus("Нет веб-вкладок для сохранения пространства.");
+            return;
+        }
+
+        var prompt = new TextPromptWindow("Сохранить пространство", "НАЗВАНИЕ ПРОСТРАНСТВА", "", "Сохранить")
+        {
+            Owner = this,
+        };
+        if (prompt.ShowDialog() != true) return;
+        var name = prompt.Value;
+        if (name.Length == 0)
+        {
+            UpdateStatus("Имя пространства пустое.");
+            return;
+        }
+
+        try
+        {
+            _store.SaveWorkspace(name, JsonSerializer.Serialize(tabs), tabs.Count);
+            UpdateStatus($"Пространство «{name}» сохранено: {tabs.Count} {TabWord(tabs.Count)}.");
+        }
+        catch (Exception ex)
+        {
+            UpdateStatus("Не удалось сохранить пространство: " + ex.Message);
+        }
+    }
+
+    private async Task OpenWorkspaceAsync(long id)
+    {
+        var entry = _store.Workspace(id);
+        if (entry is null)
+        {
+            UpdateStatus("Пространство не найдено.");
+            return;
+        }
+
+        List<WorkspaceTab>? saved = null;
+        try
+        {
+            saved = JsonSerializer.Deserialize<List<WorkspaceTab>>(entry.TabsJson,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        }
+        catch
+        {
+            saved = null;
+        }
+
+        if (saved is null || saved.Count == 0)
+        {
+            UpdateStatus($"В пространстве «{entry.Name}» нет вкладок.");
+            return;
+        }
+
+        var opened = 0;
+        foreach (var item in saved.Take(100))
+        {
+            var url = (item.Url ?? "").Trim();
+            if (!IsWebUrl(url)) continue;
+
+            TabModel? tab;
+            if (opened == 0 && _ws.Tabs.Count == 1 && _ws.Active is { } active && !IsWebUrl(active.Url))
+            {
+                tab = active;
+                _ws.Navigate(url);
+            }
+            else
+            {
+                tab = await _ws.NewTabAsync(url, background: opened > 0);
+            }
+
+            if (tab is not null)
+            {
+                if (item.Pinned) tab.IsPinned = true;
+                var group = TabModel.NormalizeGroupColor(item.GroupColor);
+                if (group.Length > 0) tab.GroupColor = group;
+            }
+            opened++;
+        }
+
+        if (opened == 0)
+        {
+            UpdateStatus($"В пространстве «{entry.Name}» нет допустимых ссылок.");
+            return;
+        }
+
+        _ws.Active?.View.Focus();
+        UpdateStatus($"Пространство «{entry.Name}» открыто: {opened} {TabWord(opened)}.");
+    }
+
+    private static bool IsWebUrl(string? url) =>
+        !string.IsNullOrWhiteSpace(url)
+        && Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && uri.Scheme is "http" or "https"
+        && Workspace.IsSafeNavigationUrl(url);
+
+    private static string TabWord(int count)
+    {
+        var n = Math.Abs(count) % 100;
+        if (n is >= 11 and <= 14) return "вкладок";
+        return (n % 10) switch
+        {
+            1 => "вкладка",
+            2 or 3 or 4 => "вкладки",
+            _ => "вкладок",
+        };
+    }
+
     private void RebuildPalette(string filter, bool tabsOnly = false)
     {
         _paletteItems.Clear();
@@ -1713,6 +2392,15 @@ public partial class MainWindow : Window
             {
                 if (query.Length > 0 && !command.Title.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
                 _paletteItems.Add(new Suggestion(command.Title, command.Hint, command.Id, command.Glyph, false));
+            }
+
+            foreach (var workspace in _store.Workspaces()
+                         .Where(w => query.Length == 0 || w.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
+                         .Take(8))
+            {
+                _paletteItems.Add(new Suggestion(workspace.Name,
+                    $"пространство · {workspace.TabCount} {TabWord(workspace.TabCount)}",
+                    "workspace:" + workspace.Id, "\uE8B7", false));
             }
 
             if (query.Length > 0)
@@ -1732,6 +2420,23 @@ public partial class MainWindow : Window
                     _paletteItems.Add(new Suggestion(
                         string.IsNullOrWhiteSpace(entry.Title) ? entry.Url : entry.Title,
                         "история · " + ShortUrl(entry.Url), entry.Url, "\uE81C", false));
+                }
+
+                foreach (var note in _store.Notes()
+                             .Where(n => n.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
+                                         || n.Body.Contains(query, StringComparison.OrdinalIgnoreCase)
+                                         || n.Url.Contains(query, StringComparison.OrdinalIgnoreCase))
+                             .Take(6))
+                {
+                    if (string.IsNullOrWhiteSpace(note.Url)) continue;
+                    if (!Uri.TryCreate(note.Url, UriKind.Absolute, out var noteUri)
+                        || noteUri.Scheme is not ("http" or "https")) continue;
+
+                    var excerpt = note.Body.Replace("\r", " ").Replace("\n", " ").Trim();
+                    if (excerpt.Length > 48) excerpt = excerpt[..48] + "…";
+                    var noteTitle = string.IsNullOrWhiteSpace(note.Title) ? ShortUrl(note.Url) : note.Title;
+                    var noteSubtitle = "заметка · " + (excerpt.Length > 0 ? excerpt + " · " : "") + ShortUrl(note.Url);
+                    _paletteItems.Add(new Suggestion(noteTitle, noteSubtitle, note.Url, "\uE8A5", false));
                 }
             }
         }
@@ -1786,6 +2491,13 @@ public partial class MainWindow : Window
     {
         if (item is null) return;
         PalettePopup.IsOpen = false;
+
+        if (item.Url.StartsWith("workspace:", StringComparison.Ordinal)
+            && long.TryParse(item.Url["workspace:".Length..], out var workspaceId))
+        {
+            _ = OpenWorkspaceAsync(workspaceId);
+            return;
+        }
 
         if (item.Url.StartsWith("tab:", StringComparison.Ordinal))
         {
@@ -2532,6 +3244,9 @@ public partial class MainWindow : Window
         group = _ws.Active?.GroupColor,
         groups = _ws.Tabs.Where(t => t.HasGroup).Select(t => new { t.Title, t.Url, t.GroupColor }).ToArray(),
         notes = _store.Notes().Count,
+        reading = _store.ReadingItems().Count,
+        workspaces = _store.Workspaces().Count,
+        downloads = _store.Downloads().Count,
         globalHotkey = _hotkeyRegistered,
         globalHotkeyEnabled = _store.Get("global.hotkey", "1") == "1",
         securityGlyph = SecurityGlyph.Text,
@@ -2541,6 +3256,7 @@ public partial class MainWindow : Window
         privacySaveHistory = _store.Get("privacy.save_history", "1") == "1",
         privacySaveSession = _store.Get("privacy.save_session", "1") == "1",
         privacyLogUrls = App.LogUrls,
+        privacyClearOnExit = _store.Get("privacy.clear_on_exit", "0") == "1",
         permissions = _store.PermissionCount(),
         warnDownloads = _store.Get("security.warn_downloads", "1") == "1",
         status = StatusText.Text,
@@ -2577,11 +3293,21 @@ public partial class MainWindow : Window
         Focus();
     }
 
+    private void OpenRemoteUrl(string url)
+    {
+        if (!Workspace.IsSafeRemoteNavigationUrl(url))
+        {
+            UpdateStatus("Ссылка с небезопасной схемой заблокирована");
+            return;
+        }
+        _ = _ws.NewTabAsync(url);
+    }
+
     public void OpenExternalUrl(string url)
     {
         if (!Workspace.IsSafeNavigationUrl(url))
         {
-            App.Log("blocked external url: " + url);
+            App.Log("blocked external url: " + PrivacyGuard.ForLog(url, App.LogUrls));
             UpdateStatus("Внешняя ссылка заблокирована: недопустимая схема");
             return;
         }

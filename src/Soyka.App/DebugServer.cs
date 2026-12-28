@@ -18,6 +18,7 @@ public sealed class DebugServer
     private readonly MainWindow _window;
     private readonly int _port;
     private readonly string _token;
+    private readonly SemaphoreSlim _slots = new(32, 32);
 
     public DebugServer(MainWindow window, int port, string token)
     {
@@ -55,7 +56,17 @@ public sealed class DebugServer
                 return;
             }
 
-            _ = Task.Run(() => HandleAsync(client));
+            if (!_slots.Wait(0))
+            {
+                try { client.Dispose(); } catch { }
+                continue;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                try { await HandleAsync(client); }
+                finally { _slots.Release(); }
+            });
         }
     }
 
@@ -64,15 +75,25 @@ public sealed class DebugServer
         try
         {
             using var _ = client;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             await using var stream = client.GetStream();
             using var reader = new StreamReader(stream, Encoding.ASCII, false, 8192, leaveOpen: true);
 
-            var requestLine = await reader.ReadLineAsync() ?? "";
-            string? line;
-            do
+            var requestLine = await ReadLineLimitedAsync(reader, 8192, cts.Token) ?? "";
+            var headerCount = 0;
+            var headerChars = 0;
+            while (true)
             {
-                line = await reader.ReadLineAsync();
-            } while (!string.IsNullOrEmpty(line));
+                var line = await ReadLineLimitedAsync(reader, 4096, cts.Token);
+                if (string.IsNullOrEmpty(line)) break;
+                headerCount++;
+                headerChars += line.Length;
+                if (headerCount > 64 || headerChars > 16384)
+                {
+                    await RespondAsync(stream, 400, "headers too large");
+                    return;
+                }
+            }
 
             var parts = requestLine.Split(' ');
             if (parts.Length < 2)
@@ -145,6 +166,23 @@ public sealed class DebugServer
         await stream.WriteAsync(header);
         await stream.WriteAsync(payload);
         await stream.FlushAsync();
+    }
+
+    private static async Task<string?> ReadLineLimitedAsync(StreamReader reader, int maxChars,
+        CancellationToken cancellationToken)
+    {
+        var builder = new StringBuilder();
+        var one = new char[1];
+        while (true)
+        {
+            var read = await reader.ReadAsync(one.AsMemory(0, 1), cancellationToken);
+            if (read == 0) return builder.Length == 0 ? null : builder.ToString();
+            var c = one[0];
+            if (c == '\n') return builder.ToString();
+            if (c == '\r') continue;
+            if (builder.Length >= maxChars) throw new InvalidDataException("request line too long");
+            builder.Append(c);
+        }
     }
 
     private static bool TokenMatches(string supplied, string expected)

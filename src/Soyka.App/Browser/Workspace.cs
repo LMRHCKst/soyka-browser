@@ -234,7 +234,7 @@ public sealed class Workspace
         var target = string.IsNullOrWhiteSpace(url) ? NewTabUrl : url;
         if (!IsSafeNavigationUrl(target))
         {
-            App.Log("blocked new tab url: " + target);
+            App.Log("blocked new tab url: " + PrivacyGuard.ForLog(target, App.LogUrls));
             target = NewTabUrl;
         }
         view.CoreWebView2!.Navigate(target);
@@ -245,6 +245,12 @@ public sealed class Workspace
         !string.IsNullOrWhiteSpace(url) &&
         Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
         uri.Scheme is "http" or "https" or "file";
+
+    /// <summary>Ссылки из веб-контента: локальные file:// и прочие схемы запрещены.</summary>
+    public static bool IsSafeRemoteNavigationUrl(string? url) =>
+        !string.IsNullOrWhiteSpace(url) &&
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+        uri.Scheme is "http" or "https";
 
     private static WebView2 CreateView() => new()
     {
@@ -280,7 +286,7 @@ public sealed class Workspace
             core.SetVirtualHostNameToFolderMapping(
                 AssetsHost,
                 Path.Combine(AppContext.BaseDirectory, "assets"),
-                CoreWebView2HostResourceAccessKind.Allow);
+                CoreWebView2HostResourceAccessKind.DenyCors);
         }
         catch (Exception ex)
         {
@@ -294,6 +300,7 @@ public sealed class Workspace
         {
             tab.IsLoading = true;
             tab.ResetBlocked();
+            tab.CosmeticScript = "";
             Status?.Invoke(e.Uri);
         };
 
@@ -386,10 +393,10 @@ public sealed class Workspace
         {
             e.Handled = true;
             if (string.IsNullOrWhiteSpace(e.Uri)) return;
-            if (!IsSafeNavigationUrl(e.Uri))
+            if (!IsSafeRemoteNavigationUrl(e.Uri))
             {
-                App.Log("blocked new window scheme: " + e.Uri);
-                Status?.Invoke("Заблокирована ссылка с небезопасной схемой: " + e.Uri);
+                App.Log("blocked new window scheme: " + PrivacyGuard.ForLog(e.Uri, App.LogUrls));
+                Status?.Invoke("Заблокирована ссылка с небезопасной схемой");
                 return;
             }
             await NewTabAsync(e.Uri);
@@ -926,7 +933,7 @@ public sealed class Workspace
         if (Active?.Core is null) return;
         if (!IsSafeNavigationUrl(target))
         {
-            App.Log("blocked navigation: " + target);
+            App.Log("blocked navigation: " + PrivacyGuard.ForLog(target, App.LogUrls));
             Status?.Invoke("Переход по небезопасной схеме заблокирован");
             return;
         }

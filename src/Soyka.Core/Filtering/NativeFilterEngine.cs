@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Soyka.Core.Filtering;
@@ -115,10 +116,29 @@ public sealed class NativeFilterEngine : IDisposable
                 return null;
             }
 
-            var files = Directory.GetFiles(filtersDirectory, "*.txt");
+            var allFiles = Directory.GetFiles(filtersDirectory, "*.txt");
+            var sourceNames = new HashSet<string>(FilterUpdater.Sources.Select(s => s.File), StringComparer.OrdinalIgnoreCase);
+            var hashes = FilterUpdater.LoadManifestHashes(filtersDirectory);
+            var files = allFiles.Where(file =>
+            {
+                var name = Path.GetFileName(file);
+                if (!sourceNames.Contains(name)) return true;
+                if (hashes is null || !hashes.TryGetValue(name, out var expected)) return false;
+                try
+                {
+                    var bytes = File.ReadAllBytes(file);
+                    var actual = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+                    return string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase);
+                }
+                catch
+                {
+                    return false;
+                }
+            }).ToArray();
+
             if (files.Length == 0)
             {
-                status = "нет файлов фильтров";
+                status = "нет проверенных файлов фильтров";
                 engine.Dispose();
                 return null;
             }

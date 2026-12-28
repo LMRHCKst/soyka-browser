@@ -51,6 +51,7 @@ public static class ReaderService
     private const string ExtractScript = """
         (() => {
           const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          const attr = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
           const pick = () => {
             const candidates = [
@@ -85,9 +86,13 @@ public static class ReaderService
             if (tag === 'img') {
               const src = node.currentSrc || node.src || '';
               if (!src.startsWith('http')) continue;
+              try {
+                const parsed = new URL(src);
+                if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+              } catch { continue; }
               const w = node.naturalWidth || 0;
               if (w < 300) continue;
-              out += '<p><img src="' + src + '" loading="lazy"></p>';
+              out += '<p><img src="' + attr(src) + '" loading="lazy"></p>';
               continue;
             }
 

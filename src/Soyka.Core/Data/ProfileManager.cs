@@ -104,13 +104,25 @@ public static class ProfileManager
             return false;
         }
 
-        if (id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || id.Contains('/') || id.Contains('\\'))
+        var cleanId = (id ?? "").Trim();
+        if (cleanId is "." or ".."
+            || cleanId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+            || cleanId.Contains('/') || cleanId.Contains('\\'))
         {
             error = "Недопустимый идентификатор профиля.";
             return false;
         }
 
-        var dir = Path.Combine(ProfilesDirectory(baseRoot), id);
+        var profilesRoot = Path.GetFullPath(ProfilesDirectory(baseRoot));
+        var dir = Path.GetFullPath(Path.Combine(profilesRoot, cleanId));
+        var prefix = profilesRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                     + Path.DirectorySeparatorChar;
+        if (!dir.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            error = "Недопустимый идентификатор профиля.";
+            return false;
+        }
+
         if (!Directory.Exists(dir))
         {
             error = "Профиль не найден.";
@@ -119,6 +131,13 @@ public static class ProfileManager
 
         try
         {
+            var attributes = File.GetAttributes(dir);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                error = "Профиль является ссылкой/точкой монтирования — удалять его так нельзя.";
+                return false;
+            }
+
             Directory.Delete(dir, recursive: true);
             return true;
         }

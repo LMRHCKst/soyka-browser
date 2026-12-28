@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Windows;
+using Microsoft.Win32;
 using Soyka.Core.Data;
 using Soyka.Core.Filtering;
 
@@ -44,7 +46,10 @@ public partial class SettingsWindow : Window
         SaveHistoryCheck.IsChecked = _store.Get("privacy.save_history", "1") == "1";
         SaveSessionCheck.IsChecked = _store.Get("privacy.save_session", "1") == "1";
         LogUrlsCheck.IsChecked = _store.Get("privacy.log_urls", "0") == "1";
+        ClearOnExitCheck.IsChecked = _store.Get("privacy.clear_on_exit", "0") == "1";
 
+        ReloadPermissions();
+        ReloadWorkspaces();
         if (!string.IsNullOrWhiteSpace(currentHost)) HostBox.Text = currentHost;
         ReloadHosts();
         ReloadProfiles();
@@ -238,6 +243,15 @@ public partial class SettingsWindow : Window
         Hint.Text = on ? "В отладочный журнал пишутся полные адреса." : "В журнал пишутся только домены.";
     }
 
+    private void ClearOnExit_Click(object sender, RoutedEventArgs e)
+    {
+        var on = ClearOnExitCheck.IsChecked == true;
+        _store.Set("privacy.clear_on_exit", on ? "1" : "0");
+        Hint.Text = on
+            ? "При выходе cookie, кэш и данные сайтов будут очищены при следующем запуске."
+            : "Данные сайтов при выходе очищаться не будут.";
+    }
+
     private void WarnDownloads_Click(object sender, RoutedEventArgs e)
     {
         var on = WarnDownloadsCheck.IsChecked == true;
@@ -245,10 +259,49 @@ public partial class SettingsWindow : Window
         Hint.Text = on ? "Опасные файлы будут запрашивать подтверждение." : "Предупреждения о скачивании опасных файлов выключены.";
     }
 
+    private void ReloadPermissions()
+    {
+        PermissionsList.ItemsSource = null;
+        PermissionsList.ItemsSource = _store.Permissions();
+    }
+
+    private void ReloadWorkspaces()
+    {
+        WorkspacesList.ItemsSource = null;
+        WorkspacesList.ItemsSource = _store.Workspaces();
+    }
+
+    private void DeleteWorkspace_Click(object sender, RoutedEventArgs e)
+    {
+        if (WorkspacesList.SelectedItem is not WorkspaceEntry workspace)
+        {
+            Hint.Text = "Выберите пространство в списке.";
+            return;
+        }
+
+        _store.RemoveWorkspace(workspace.Id);
+        ReloadWorkspaces();
+        Hint.Text = $"Пространство «{workspace.Name}» удалено.";
+    }
+
     private void ClearPermissions_Click(object sender, RoutedEventArgs e)
     {
         _store.ClearPermissions();
+        ReloadPermissions();
         Hint.Text = "Разрешения сайтов сброшены — при следующем запросе Сойка спросит снова.";
+    }
+
+    private void RemovePermission_Click(object sender, RoutedEventArgs e)
+    {
+        if (PermissionsList.SelectedItem is not SitePermissionEntry permission)
+        {
+            Hint.Text = "Выберите разрешение в списке.";
+            return;
+        }
+
+        _store.RemovePermission(permission.Origin, permission.Kind);
+        ReloadPermissions();
+        Hint.Text = $"Разрешение для {permission.Origin} убрано — при следующем запросе Сойка спросит снова.";
     }
 
     private void ClearBrowsingData_Click(object sender, RoutedEventArgs e)
@@ -279,6 +332,60 @@ public partial class SettingsWindow : Window
     {
         _store.ClearHistory();
         Hint.Text = "История очищена.";
+    }
+
+    private void ClearDownloads_Click(object sender, RoutedEventArgs e)
+    {
+        _store.ClearDownloads();
+        Hint.Text = "Список загрузок очищен — скачанные файлы на диске остались.";
+    }
+
+    private void ExportData_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "Экспорт данных Сойки",
+            Filter = "Резервная копия Сойки (*.json)|*.json",
+            DefaultExt = ".json",
+            AddExtension = true,
+            FileName = $"soyka-backup-{DateTime.Now:yyyy-MM-dd}.json",
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        try
+        {
+            File.WriteAllText(dialog.FileName, _store.ExportJson(), new UTF8Encoding(false));
+            Hint.Text = "Данные экспортированы: " + dialog.FileName;
+        }
+        catch (Exception ex)
+        {
+            Hint.Text = "Не удалось экспортировать: " + ex.Message;
+        }
+    }
+
+    private void ImportData_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Импорт данных Сойки",
+            Filter = "Резервная копия Сойки (*.json)|*.json|Все файлы (*.*)|*.*",
+            CheckFileExists = true,
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        try
+        {
+            var info = new FileInfo(dialog.FileName);
+            if (info.Length > 25_000_000)
+                throw new InvalidDataException("Файл больше 25 МБ.");
+
+            var result = _store.ImportJson(File.ReadAllText(dialog.FileName));
+            Hint.Text = $"Импортировано: история {result.History}, закладки {result.Bookmarks}, заметки {result.Notes}; пропущено {result.Skipped}.";
+        }
+        catch (Exception ex)
+        {
+            Hint.Text = "Не удалось импортировать: " + ex.Message;
+        }
     }
 
     private void ClearHosts_Click(object sender, RoutedEventArgs e)

@@ -10,7 +10,7 @@ namespace Soyka;
 public partial class App : Application
 {
     /// <summary>Общий каталог всех профилей: %LOCALAPPDATA%\Soyka.</summary>
-    public const string Version = "1.0";
+    public const string Version = "1.8";
 
     public static string BaseRoot { get; private set; } = "";
     /// <summary>Каталог текущего профиля (данные, сессия, база, кэш фильтров).</summary>
@@ -69,7 +69,23 @@ public partial class App : Application
             return;
         }
 
-        Log($"start {DateTime.Now:HH:mm:ss.fff} profile={ProfileId} ({ProfileName}) root={Root}");
+        Log($"start {DateTime.Now:HH:mm:ss.fff} profile={ProfileId}");
+
+        var clearFlag = Path.Combine(Root, "clear_on_exit.flag");
+        if (File.Exists(clearFlag))
+        {
+            try
+            {
+                var profileData = Path.Combine(Root, "profile");
+                if (Directory.Exists(profileData)) Directory.Delete(profileData, recursive: true);
+                File.Delete(clearFlag);
+                Log("profile cleared on exit");
+            }
+            catch (Exception ex)
+            {
+                Log("profile clear failed: " + ex.Message);
+            }
+        }
 
         try
         {
@@ -103,7 +119,17 @@ public partial class App : Application
         if (debugIndex >= 0 && debugIndex + 1 < e.Args.Length && int.TryParse(e.Args[debugIndex + 1], out var debugPort))
         {
             var debugToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-            Log("debug token: " + debugToken);
+            try
+            {
+                // токен не пишем в общий журнал: только отдельный файл профиля для отладки
+                var tokenPath = Path.Combine(Root, "debug.token");
+                File.WriteAllText(tokenPath, debugToken);
+                Log("debug token file: " + tokenPath);
+            }
+            catch (Exception ex)
+            {
+                Log("debug token file failed: " + ex.Message);
+            }
             new DebugServer(window, debugPort, debugToken).Start();
         }
     }
@@ -173,6 +199,13 @@ public partial class App : Application
     {
         try
         {
+            if (LogPath.Length == 0) return;
+            var info = new FileInfo(LogPath);
+            if (info.Exists && info.Length > 2_000_000)
+            {
+                var old = LogPath + ".old";
+                try { File.Move(LogPath, old, overwrite: true); } catch { }
+            }
             File.AppendAllText(LogPath, $"{DateTime.Now:HH:mm:ss.fff} {message}\r\n");
         }
         catch

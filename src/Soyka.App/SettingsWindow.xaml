@@ -55,6 +55,8 @@
                                   Content="Запоминать открытые вкладки между запусками" />
                         <CheckBox x:Name="LogUrlsCheck" Margin="0,8,0,0" Click="LogUrls_Click"
                                   Content="Писать полные адреса в отладочный журнал (по умолчанию только домены)" />
+                        <CheckBox x:Name="ClearOnExitCheck" Margin="0,8,0,0" Click="ClearOnExit_Click"
+                                  Content="Очищать cookie, кэш и данные сайтов при выходе (история и закладки остаются)" />
                         <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#5F6368" FontSize="12"
                                    Text="Из адресов истории удаляются utm_*-метки и известные tracking-параметры. Cookie и кэш очищаются в разделе «Безопасность»; у каждого профиля свои данные." />
                     </StackPanel>
@@ -99,6 +101,10 @@
                             <Button Content="Очистить кэш, куки и данные сайтов" Style="{StaticResource Btn}"
                                     Margin="8,0,0,0" Click="ClearBrowsingData_Click" />
                         </StackPanel>
+                        <ListBox x:Name="PermissionsList" Height="86" Margin="0,10,0,0" DisplayMemberPath="Display"
+                                 BorderBrush="#E2E3E6" BorderThickness="1" Background="#FFFFFF" />
+                        <Button Content="Убрать выбранное разрешение" Style="{StaticResource Btn}" Margin="0,8,0,0"
+                                HorizontalAlignment="Left" Click="RemovePermission_Click" />
                     </StackPanel>
                 </Border>
 
@@ -168,9 +174,25 @@
 
                 <TextBlock Text="ДАННЫЕ" Style="{StaticResource Section}" />
                 <Border Style="{StaticResource Card}">
-                    <StackPanel Orientation="Horizontal">
-                        <Button Content="Очистить историю" Style="{StaticResource Btn}" Click="ClearHistory_Click" />
-                        <Button Content="Снять все исключения" Style="{StaticResource Btn}" Margin="8,0,0,0" Click="ClearHosts_Click" />
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <Button Content="Очистить историю" Style="{StaticResource Btn}" Click="ClearHistory_Click" />
+                            <Button Content="Снять все исключения" Style="{StaticResource Btn}" Margin="8,0,0,0" Click="ClearHosts_Click" />
+                            <Button Content="Очистить список загрузок" Style="{StaticResource Btn}" Margin="8,0,0,0" Click="ClearDownloads_Click" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <Button Content="Экспортировать данные…" Style="{StaticResource Btn}" Click="ExportData_Click" />
+                            <Button Content="Импортировать данные…" Style="{StaticResource Btn}" Margin="8,0,0,0" Click="ImportData_Click" />
+                        </StackPanel>
+                        <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#5F6368" FontSize="12"
+                                   Text="Резервная копия — история, закладки и заметки в JSON. Cookie, пароли и настройки в неё не попадают." />
+                        <TextBlock Margin="0,14,0,6" TextWrapping="Wrap" Foreground="#5F6368" FontSize="12"
+                                   Text="Рабочие пространства: сохранить текущее окно со вкладками можно из палитры (Ctrl+K), открыть или удалить — здесь и в палитре." />
+                        <StackPanel Orientation="Horizontal">
+                            <ListBox x:Name="WorkspacesList" Height="72" Width="360" DisplayMemberPath="Display" />
+                            <Button Content="Удалить выбранное" Style="{StaticResource Btn}" Margin="8,0,0,0"
+                                    VerticalAlignment="Top" Click="DeleteWorkspace_Click" />
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 

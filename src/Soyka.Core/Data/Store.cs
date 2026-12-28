@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace Soyka.Core.Data;
@@ -9,6 +10,46 @@ public sealed record DownloadEntry(long Id, string Url, string Path, long Total,
 public sealed record TopSite(string Url, string Title, int Visits);
 public sealed record NoteEntry(long Id, string Url, string Title, string Body, long CreatedAt);
 public sealed record ClosedTabEntry(long Id, string Url, string Title, long ClosedAt);
+public sealed record BackupImportResult(int History, int Bookmarks, int Notes, int Skipped);
+public sealed record WorkspaceEntry(long Id, string Name, string TabsJson, int TabCount, long CreatedAt)
+{
+    public string Display => $"{Name} — {TabCount} вкл.";
+}
+public sealed record WorkspaceTab(string Url, string Title, bool Pinned = false, string GroupColor = "");
+public sealed record ReadingItemEntry(long Id, string Url, string Title, string Excerpt, long CreatedAt);
+public sealed record ReadingItemContent(long Id, string Url, string Title, string Html, string Excerpt, long CreatedAt);
+public sealed record SitePermissionEntry(string Origin, string Kind, bool Allowed, long UpdatedAt)
+{
+    public string Display
+    {
+        get
+        {
+            var kind = Kind switch
+            {
+                "Camera" => "камера",
+                "Microphone" => "микрофон",
+                "Geolocation" => "геолокация",
+                "Notifications" => "уведомления",
+                "ClipboardRead" => "буфер обмена",
+                "OtherSensors" => "датчики",
+                "MultipleAutomaticDownloads" => "автозагрузки",
+                "FileReadWrite" => "файлы",
+                "Autoplay" => "автозвук",
+                "LocalFonts" => "шрифты",
+                "MidiSystemExclusiveMessages" => "MIDI",
+                "WindowManagement" => "окна",
+                "PersistentStorage" => "хранилище",
+                _ => Kind,
+            };
+            return $"{Origin} · {kind} · {(Allowed ? "разрешено" : "запрещено")}";
+        }
+    }
+}
+public sealed record BackupFile(string Format, int Version, long ExportedAt,
+    List<BackupHistory>? History, List<BackupBookmark>? Bookmarks, List<BackupNote>? Notes);
+public sealed record BackupHistory(string Url, string Title, long VisitedAt, int Visits);
+public sealed record BackupBookmark(string Url, string Title, long CreatedAt);
+public sealed record BackupNote(string Url, string Title, string Body, long CreatedAt);
 
 /// <summary>Всё, что браузер помнит о себе: история, закладки, загрузки, настройки.</summary>
 public sealed class Store
@@ -97,6 +138,22 @@ public sealed class Store
                 allowed INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY(origin, kind));
+
+            CREATE TABLE IF NOT EXISTS workspaces(
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                tabs_json TEXT NOT NULL,
+                tab_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL);
+
+            CREATE TABLE IF NOT EXISTS reading_items(
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                html TEXT NOT NULL,
+                excerpt TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS ix_reading_time ON reading_items(created_at DESC);
             """;
         cmd.ExecuteNonQuery();
     }
@@ -305,6 +362,22 @@ public sealed class Store
         cmd.ExecuteNonQuery();
     }
 
+    public int RemoveHistorySite(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return 0;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            DELETE FROM history
+            WHERE lower(url) LIKE 'http://' || lower($h) || '/%'
+               OR lower(url) LIKE 'https://' || lower($h) || '/%'
+               OR lower(url) = 'http://' || lower($h)
+               OR lower(url) = 'https://' || lower($h);
+            """;
+        cmd.Parameters.AddWithValue("$h", host.Trim());
+        return cmd.ExecuteNonQuery();
+    }
+
     // ---------- разрешения сайтов ----------
 
     public bool? GetPermission(string origin, string kind)
@@ -349,6 +422,178 @@ public sealed class Store
         using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM site_permissions";
         return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+    }
+
+    public IReadOnlyList<SitePermissionEntry> Permissions()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT origin, kind, allowed, updated_at FROM site_permissions ORDER BY origin, kind";
+        var result = new List<SitePermissionEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            result.Add(new SitePermissionEntry(reader.GetString(0), reader.GetString(1),
+                reader.GetInt64(2) != 0, reader.GetInt64(3)));
+        return result;
+    }
+
+    public void RemovePermission(string origin, string kind)
+    {
+        if (string.IsNullOrWhiteSpace(origin) || string.IsNullOrWhiteSpace(kind)) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM site_permissions WHERE origin = $o AND kind = $k";
+        cmd.Parameters.AddWithValue("$o", origin.ToLowerInvariant());
+        cmd.Parameters.AddWithValue("$k", kind);
+        cmd.ExecuteNonQuery();
+    }
+
+    // ---------- рабочие пространства ----------
+
+    public IReadOnlyList<WorkspaceEntry> Workspaces()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, name, tabs_json, tab_count, created_at FROM workspaces ORDER BY created_at DESC, id DESC";
+        var result = new List<WorkspaceEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            result.Add(new WorkspaceEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
+                (int)reader.GetInt64(3), reader.GetInt64(4)));
+        return result;
+    }
+
+    public WorkspaceEntry? Workspace(long id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, name, tabs_json, tab_count, created_at FROM workspaces WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        return new WorkspaceEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
+            (int)reader.GetInt64(3), reader.GetInt64(4));
+    }
+
+    public long SaveWorkspace(string name, string tabsJson, int tabCount)
+    {
+        var cleanName = (name ?? "").Trim();
+        if (cleanName.Length == 0) throw new ArgumentException("Пустое имя пространства.", nameof(name));
+        if (cleanName.Length > 60) cleanName = cleanName[..60];
+        if (string.IsNullOrEmpty(tabsJson)) throw new ArgumentException("Пустой список вкладок.", nameof(tabsJson));
+        var count = Math.Clamp(tabCount, 0, 10_000);
+
+        using var db = Open();
+        using (var cmd = db.CreateCommand())
+        {
+            cmd.CommandText = """
+                INSERT INTO workspaces(name, tabs_json, tab_count, created_at) VALUES($n, $j, $c, $ts)
+                ON CONFLICT(name) DO UPDATE SET
+                    tabs_json = excluded.tabs_json,
+                    tab_count = excluded.tab_count,
+                    created_at = excluded.created_at;
+                """;
+            cmd.Parameters.AddWithValue("$n", cleanName);
+            cmd.Parameters.AddWithValue("$j", tabsJson);
+            cmd.Parameters.AddWithValue("$c", count);
+            cmd.Parameters.AddWithValue("$ts", Now());
+            cmd.ExecuteNonQuery();
+        }
+
+        using var find = db.CreateCommand();
+        find.CommandText = "SELECT id FROM workspaces WHERE name = $n LIMIT 1";
+        find.Parameters.AddWithValue("$n", cleanName);
+        return Convert.ToInt64(find.ExecuteScalar() ?? 0L);
+    }
+
+    public void RemoveWorkspace(long id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM workspaces WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    // ---------- библиотека чтения ----------
+
+    public IReadOnlyList<ReadingItemEntry> ReadingItems()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, url, title, excerpt, created_at FROM reading_items ORDER BY created_at DESC, id DESC LIMIT 500";
+        var result = new List<ReadingItemEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            result.Add(new ReadingItemEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
+                reader.GetString(3), reader.GetInt64(4)));
+        return result;
+    }
+
+    public ReadingItemContent? ReadingItem(long id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, url, title, html, excerpt, created_at FROM reading_items WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        return new ReadingItemContent(reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
+            reader.GetString(3), reader.GetString(4), reader.GetInt64(5));
+    }
+
+    public long SaveReadingItem(string url, string title, string html, string excerpt)
+    {
+        var cleanUrl = (url ?? "").Trim();
+        if (cleanUrl.Length == 0 || cleanUrl.Length > 4000 || !IsSafeBackupUrl(cleanUrl))
+            throw new ArgumentException("Недопустимый адрес статьи.", nameof(url));
+        if (string.IsNullOrWhiteSpace(html))
+            throw new ArgumentException("Пустой текст статьи.", nameof(html));
+
+        var cleanTitle = Truncate(string.IsNullOrWhiteSpace(title) ? cleanUrl : title.Trim(), 500);
+        var cleanHtml = Truncate(html, 800_000);
+        var cleanExcerpt = Truncate((excerpt ?? "").Trim(), 500);
+
+        using var db = Open();
+        using (var cmd = db.CreateCommand())
+        {
+            cmd.CommandText = """
+                INSERT INTO reading_items(url, title, html, excerpt, created_at) VALUES($u, $t, $h, $e, $ts)
+                ON CONFLICT(url) DO UPDATE SET
+                    title = excluded.title,
+                    html = excluded.html,
+                    excerpt = excluded.excerpt,
+                    created_at = excluded.created_at;
+                """;
+            cmd.Parameters.AddWithValue("$u", cleanUrl);
+            cmd.Parameters.AddWithValue("$t", cleanTitle);
+            cmd.Parameters.AddWithValue("$h", cleanHtml);
+            cmd.Parameters.AddWithValue("$e", cleanExcerpt);
+            cmd.Parameters.AddWithValue("$ts", Now());
+            cmd.ExecuteNonQuery();
+        }
+
+        using var find = db.CreateCommand();
+        find.CommandText = "SELECT id FROM reading_items WHERE url = $u LIMIT 1";
+        find.Parameters.AddWithValue("$u", cleanUrl);
+        return Convert.ToInt64(find.ExecuteScalar() ?? 0L);
+    }
+
+    public void RemoveReadingItem(long id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM reading_items WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void ClearReadingItems()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM reading_items";
+        cmd.ExecuteNonQuery();
     }
 
     // ---------- заметки / коллекции ----------
@@ -436,6 +681,23 @@ public sealed class Store
         return result;
     }
 
+    public void RemoveDownload(long id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM downloads WHERE id = $id";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void ClearDownloads()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "DELETE FROM downloads";
+        cmd.ExecuteNonQuery();
+    }
+
     // ---------- настройки ----------
 
     public string Get(string key, string fallback = "")
@@ -521,6 +783,148 @@ public sealed class Store
         using var reader = cmd.ExecuteReader();
         while (reader.Read()) result.Add(reader.GetString(0));
         return result;
+    }
+
+    // ---------- резервная копия пользовательских данных ----------
+
+    private static readonly JsonSerializerOptions BackupJson = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    /// <summary>История, закладки и заметки в одном JSON (без cookie, паролей и настроек).</summary>
+    public string ExportJson()
+    {
+        var payload = new BackupFile(
+            "soyka-backup", 1, Now(),
+            History("", 100_000).Select(h => new BackupHistory(h.Url, h.Title, h.VisitedAt, h.Visits)).ToList(),
+            Bookmarks().Select(b => new BackupBookmark(b.Url, b.Title, b.CreatedAt)).ToList(),
+            Notes().Select(n => new BackupNote(n.Url, n.Title, n.Body, n.CreatedAt)).ToList());
+        return JsonSerializer.Serialize(payload, BackupJson);
+    }
+
+    /// <summary>Импорт резервной копии: только http/https-ссылки, с ограничениями размеров и дедупликацией заметок.</summary>
+    public BackupImportResult ImportJson(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) throw new InvalidDataException("Пустой файл резервной копии.");
+        if (json.Length > 25_000_000) throw new InvalidDataException("Файл резервной копии слишком большой (больше 25 МБ).");
+
+        BackupFile? data;
+        try
+        {
+            data = JsonSerializer.Deserialize<BackupFile>(json, BackupJson);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException("Повреждённый JSON: " + ex.Message);
+        }
+
+        if (data is null
+            || !string.Equals(data.Format, "soyka-backup", StringComparison.OrdinalIgnoreCase)
+            || data.Version != 1)
+            throw new InvalidDataException("Это не резервная копия Сойки или неподдерживаемая версия.");
+
+        var history = data.History ?? new List<BackupHistory>();
+        var bookmarks = data.Bookmarks ?? new List<BackupBookmark>();
+        var notes = data.Notes ?? new List<BackupNote>();
+        if (history.Count + bookmarks.Count + notes.Count > 200_000)
+            throw new InvalidDataException("Слишком много записей в резервной копии.");
+
+        int historyCount = 0, bookmarkCount = 0, noteCount = 0, skipped = 0;
+        var now = Now();
+        using var db = Open();
+        using var tx = db.BeginTransaction();
+
+        using (var cmd = db.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO history(url, title, visited_at, visits) VALUES($u, $t, $v, $n)
+                ON CONFLICT(url) DO UPDATE SET
+                    title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE history.title END,
+                    visited_at = MAX(history.visited_at, excluded.visited_at),
+                    visits = MAX(history.visits, excluded.visits);
+                """;
+            var pu = cmd.Parameters.Add("$u", SqliteType.Text);
+            var pt = cmd.Parameters.Add("$t", SqliteType.Text);
+            var pv = cmd.Parameters.Add("$v", SqliteType.Integer);
+            var pn = cmd.Parameters.Add("$n", SqliteType.Integer);
+            foreach (var item in history)
+            {
+                if (item is null || !IsSafeBackupUrl(item.Url) || item.Url.Length > 4000) { skipped++; continue; }
+                pu.Value = item.Url.Trim();
+                pt.Value = Truncate(item.Title, 500);
+                pv.Value = item.VisitedAt > 0 ? item.VisitedAt : now;
+                pn.Value = Math.Clamp(item.Visits <= 0 ? 1 : item.Visits, 1, 1_000_000);
+                cmd.ExecuteNonQuery();
+                historyCount++;
+            }
+        }
+
+        using (var cmd = db.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO bookmarks(url, title, created_at) VALUES($u, $t, $ts)
+                ON CONFLICT(url) DO UPDATE SET
+                    title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE bookmarks.title END;
+                """;
+            var pu = cmd.Parameters.Add("$u", SqliteType.Text);
+            var pt = cmd.Parameters.Add("$t", SqliteType.Text);
+            var pts = cmd.Parameters.Add("$ts", SqliteType.Integer);
+            foreach (var item in bookmarks)
+            {
+                if (item is null || !IsSafeBackupUrl(item.Url) || item.Url.Length > 4000) { skipped++; continue; }
+                pu.Value = item.Url.Trim();
+                pt.Value = Truncate(item.Title, 500);
+                pts.Value = item.CreatedAt > 0 ? item.CreatedAt : now;
+                cmd.ExecuteNonQuery();
+                bookmarkCount++;
+            }
+        }
+
+        using (var cmd = db.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO notes(url, title, body, created_at)
+                SELECT $u, $t, $b, $ts
+                WHERE NOT EXISTS (SELECT 1 FROM notes WHERE url = $u AND title = $t AND body = $b);
+                """;
+            var pu = cmd.Parameters.Add("$u", SqliteType.Text);
+            var pt = cmd.Parameters.Add("$t", SqliteType.Text);
+            var pb = cmd.Parameters.Add("$b", SqliteType.Text);
+            var pts = cmd.Parameters.Add("$ts", SqliteType.Integer);
+            foreach (var item in notes)
+            {
+                if (item is null) { skipped++; continue; }
+                var url = item.Url ?? "";
+                if (url.Length > 0 && (!IsSafeBackupUrl(url) || url.Length > 4000)) { skipped++; continue; }
+                pu.Value = url.Trim();
+                pt.Value = Truncate(item.Title, 300);
+                pb.Value = Truncate(item.Body, 100_000);
+                pts.Value = item.CreatedAt > 0 ? item.CreatedAt : now;
+                var inserted = cmd.ExecuteNonQuery();
+                if (inserted > 0) noteCount++;
+                else skipped++;
+            }
+        }
+
+        tx.Commit();
+        return new BackupImportResult(historyCount, bookmarkCount, noteCount, skipped);
+    }
+
+    private static bool IsSafeBackupUrl(string? url) =>
+        !string.IsNullOrWhiteSpace(url)
+        && Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
+        && uri.Scheme is "http" or "https";
+
+    private static string Truncate(string? value, int max)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        return value.Length <= max ? value : value[..max];
     }
 
     public static string FormatTime(long unixSeconds) =>

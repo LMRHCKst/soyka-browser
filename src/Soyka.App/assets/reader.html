@@ -2,6 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src http: https:; style-src 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'">
 <meta name="color-scheme" content="light">
 <title>Чтение</title>
 <style>
@@ -51,29 +52,6 @@
   <div id="content">Текст извлекается…</div>
 </article>
 
-<script>
-  let size = 18;
-  const apply = () => { document.body.style.fontSize = size + 'px'; };
-  document.getElementById('bigger').addEventListener('click', () => { size = Math.min(30, size + 2); apply(); });
-  document.getElementById('smaller').addEventListener('click', () => { size = Math.max(13, size - 2); apply(); });
-
-  window.soykaReader = {
-    render(data) {
-      if (!data) return null;
-      document.title = (data.title || 'Чтение') + ' — чтение';
-      document.getElementById('title').textContent = data.title || 'Без заголовка';
-      const src = data.source || '';
-      let host = '';
-      try { host = src ? new URL(src).host : ''; } catch { host = ''; }
-      document.getElementById('meta').textContent = host ? ('Источник: ' + host) : '';
-      document.getElementById('content').innerHTML = data.html || '';
-      return 'ok';
-    }
-  };
-
-  if (window.chrome && window.chrome.webview) {
-    window.chrome.webview.postMessage({ soykaReaderReady: true });
-  }
-</script>
+<script src="reader.js"></script>
 </body>
 </html>
