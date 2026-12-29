@@ -49,10 +49,17 @@
                     <StackPanel>
                         <CheckBox x:Name="DntCheck" Click="Dnt_Click"
                                   Content="Отправлять сайтам DNT и Global Privacy Control (Sec-GPC)" />
+                        <CheckBox x:Name="BlockThirdPartyCookiesCheck" Margin="0,8,0,0" Click="BlockThirdPartyCookies_Click"
+                                  ToolTip="Запрещает странице отправлять и принимать cookie чужих доменов (реклама, трекеры, встроенные виджеты). Вступает в силу после перезапуска Сойки; вход через сторонние сервисы на некоторых сайтах может сломаться."
+                                  Content="Блокировать сторонние cookie (нужен перезапуск)" />
+                        <TextBlock Margin="24,4,0,0" TextWrapping="Wrap" Foreground="#5F6368" FontSize="12"
+                                   Text="Cookie чужих доменов не отправляются и не сохраняются. Настройка применяется после полного перезапуска Сойки; вход через сторонние сервисы (например, соцсети) на части сайтов может перестать работать." />
                         <CheckBox x:Name="SaveHistoryCheck" Margin="0,8,0,0" Click="SaveHistory_Click"
                                   Content="Сохранять историю посещений" />
                         <CheckBox x:Name="SaveSessionCheck" Margin="0,8,0,0" Click="SaveSession_Click"
                                   Content="Запоминать открытые вкладки между запусками" />
+                        <CheckBox x:Name="SuggestCheck" Margin="0,8,0,0" Click="Suggest_Click"
+                                  Content="Подсказки адресной строки из Яндекса (набранный текст уходит в suggest.yandex.ru)" />
                         <CheckBox x:Name="LogUrlsCheck" Margin="0,8,0,0" Click="LogUrls_Click"
                                   Content="Писать полные адреса в отладочный журнал (по умолчанию только домены)" />
                         <CheckBox x:Name="ClearOnExitCheck" Margin="0,8,0,0" Click="ClearOnExit_Click"
@@ -162,6 +169,26 @@
                     </StackPanel>
                 </Border>
 
+                <TextBlock Text="ВКЛАДКИ" Style="{StaticResource Section}" />
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="Усыплять фоновые вкладки через:"
+                                       VerticalAlignment="Center" Foreground="#1B1B1F" />
+                            <ComboBox x:Name="SleepCombo" Width="150" Margin="8,0,0,0"
+                                      SelectionChanged="SleepCombo_SelectionChanged">
+                                <ComboBoxItem Content="5 минут" Tag="5" />
+                                <ComboBoxItem Content="15 минут" Tag="15" />
+                                <ComboBoxItem Content="30 минут" Tag="30" />
+                                <ComboBoxItem Content="1 час" Tag="60" />
+                                <ComboBoxItem Content="никогда" Tag="0" />
+                            </ComboBox>
+                        </StackPanel>
+                        <TextBlock Margin="0,6,0,0" TextWrapping="Wrap" Foreground="#5F6368" FontSize="12"
+                                   Text="Активная и закреплённые вкладки не усыпляются. Вкладка, которая играет звук, тоже остаётся в памяти; выключить звук — Ctrl+M или в меню вкладки." />
+                    </StackPanel>
+                </Border>
+
                 <TextBlock Text="ГЛОБАЛЬНАЯ ГОРЯЧАЯ КЛАВИША" Style="{StaticResource Section}" />
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
@@ -186,6 +213,12 @@
                         </StackPanel>
                         <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#5F6368" FontSize="12"
                                    Text="Резервная копия — история, закладки и заметки в JSON. Cookie, пароли и настройки в неё не попадают." />
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <Button Content="Экспортировать профиль в ZIP…" Style="{StaticResource Btn}" Click="ExportProfileZip_Click" />
+                            <Button Content="Импортировать профиль из ZIP…" Style="{StaticResource Btn}" Margin="8,0,0,0" Click="ImportProfileZip_Click" />
+                        </StackPanel>
+                        <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#5F6368" FontSize="12"
+                                   Text="ZIP профиля — база (история, закладки, заметки, настройки), сессия, фильтры и profile.json. Кэш и cookie WebView2 в архив не входят; после импорта перезапустите Сойку." />
                         <TextBlock Margin="0,14,0,6" TextWrapping="Wrap" Foreground="#5F6368" FontSize="12"
                                    Text="Рабочие пространства: сохранить текущее окно со вкладками можно из палитры (Ctrl+K), открыть или удалить — здесь и в палитре." />
                         <StackPanel Orientation="Horizontal">

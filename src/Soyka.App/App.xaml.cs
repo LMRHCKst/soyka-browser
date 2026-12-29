@@ -1,16 +1,29 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.IO.Pipes;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Windows;
 using Microsoft.Web.WebView2.Core;
 using Soyka.Core.Data;
+using Soyka.Core.Security;
 
 namespace Soyka;
 
 public partial class App : Application
 {
     /// <summary>Общий каталог всех профилей: %LOCALAPPDATA%\Soyka.</summary>
-    public const string Version = "1.8";
+    public static string Version { get; } = ResolveVersion();
+
+    private static readonly BlockingCollection<string> LogQueue = new(8192);
+    private static readonly object LogWorkerLock = new();
+    private static bool _logWorkerStarted;
+
+    private static string ResolveVersion()
+    {
+        var info = typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        return string.IsNullOrWhiteSpace(info) ? "0.0" : info.Split('+')[0];
+    }
 
     public static string BaseRoot { get; private set; } = "";
     /// <summary>Каталог текущего профиля (данные, сессия, база, кэш фильтров).</summary>
@@ -37,9 +50,23 @@ public partial class App : Application
 
     protected override async void OnStartup(StartupEventArgs e)
     {
-        BaseRoot = Path.Combine(
+        DispatcherUnhandledException += (_, args) =>
+        {
+            Log("unhandled dispatcher: " + args.Exception);
+            args.Handled = true;
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            Log("unhandled appdomain: " + args.ExceptionObject);
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            Log("unobserved task: " + args.Exception);
+            args.SetObserved();
+        };
+
+        BaseRoot = PortableMode.ResolveBaseRoot(
+            AppContext.BaseDirectory,
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Soyka");
+            e.Args);
         Directory.CreateDirectory(BaseRoot);
 
         var requestedProfile = ProfileArgument(e.Args);
@@ -89,9 +116,26 @@ public partial class App : Application
 
         try
         {
+            // WebView2 environment создаётся один раз на процесс, поэтому настройка
+            // читается из БД до старта окна и применяется только после перезапуска.
+            // При любой ошибке чтения остаёмся на приватном значении по умолчанию (блокируем).
+            var blockThirdPartyCookies = true;
+            try
+            {
+                var bootstrapStore = new Store(Path.Combine(Root, "soyka.db"));
+                blockThirdPartyCookies = bootstrapStore.Get("privacy.block_third_party_cookies", "1") == "1";
+            }
+            catch (Exception ex)
+            {
+                Log("privacy setting read failed, defaulting to block third-party cookies: " + ex.Message);
+            }
+
+            var browserArguments = BrowserArguments.Build(blockThirdPartyCookies);
+            Log("browser args: " + browserArguments);
+
             var options = new CoreWebView2EnvironmentOptions
             {
-                AdditionalBrowserArguments = "--disable-features=WebContentsForceDark",
+                AdditionalBrowserArguments = browserArguments,
                 Language = "ru-RU",
             };
             WebEnvironment = await CoreWebView2Environment.CreateAsync(
@@ -197,16 +241,55 @@ public partial class App : Application
 
     public static void Log(string message)
     {
+        var line = $"{DateTime.Now:HH:mm:ss.fff} {message}";
+        EnsureLogWorker();
+        if (LogQueue.TryAdd(line)) return;
+
         try
         {
-            if (LogPath.Length == 0) return;
-            var info = new FileInfo(LogPath);
-            if (info.Exists && info.Length > 2_000_000)
+            if (LogPath.Length > 0) File.AppendAllText(LogPath, line + "\r\n");
+        }
+        catch
+        {
+        }
+    }
+
+    private static void EnsureLogWorker()
+    {
+        lock (LogWorkerLock)
+        {
+            if (_logWorkerStarted) return;
+            _logWorkerStarted = true;
+            Task.Factory.StartNew(LogWriterLoop, CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+    }
+
+    private static void LogWriterLoop()
+    {
+        var batch = new List<string>(64);
+        try
+        {
+            foreach (var first in LogQueue.GetConsumingEnumerable())
             {
-                var old = LogPath + ".old";
-                try { File.Move(LogPath, old, overwrite: true); } catch { }
+                batch.Clear();
+                batch.Add(first);
+                while (batch.Count < 64 && LogQueue.TryTake(out var more)) batch.Add(more);
+                if (LogPath.Length == 0) continue;
+                try
+                {
+                    var info = new FileInfo(LogPath);
+                    if (info.Exists && info.Length > 2_000_000)
+                    {
+                        var old = LogPath + ".old";
+                        try { File.Move(LogPath, old, overwrite: true); } catch { }
+                    }
+                    File.AppendAllText(LogPath, string.Join("\r\n", batch) + "\r\n");
+                }
+                catch
+                {
+                }
             }
-            File.AppendAllText(LogPath, $"{DateTime.Now:HH:mm:ss.fff} {message}\r\n");
         }
         catch
         {

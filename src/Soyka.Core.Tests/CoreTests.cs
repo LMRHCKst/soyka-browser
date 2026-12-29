@@ -1,6 +1,8 @@
+using Microsoft.Data.Sqlite;
 using Soyka.Core.Data;
 using Soyka.Core.Search;
 using Soyka.Core.Security;
+using Soyka.Core.Tabs;
 using Xunit;
 
 namespace Soyka.Core.Tests;
@@ -570,6 +572,101 @@ public class StoreReadingListTests
     }
 }
 
+public class AiRuntimeTests
+{
+    [Fact]
+    public void PicksSmallestMainGgufAndBuildsGpuArguments()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "soyka-ai-" + Guid.NewGuid().ToString("N"));
+        var sub = Path.Combine(root, "models");
+        Directory.CreateDirectory(sub);
+        try
+        {
+            File.WriteAllBytes(Path.Combine(sub, "text-embedding-model.gguf"), new byte[1_200_000]);
+            File.WriteAllBytes(Path.Combine(sub, "mmproj-f16.gguf"), new byte[1_100_000]);
+            var small = Path.Combine(sub, "small.gguf");
+            var big = Path.Combine(sub, "big.gguf");
+            File.WriteAllBytes(small, new byte[1_350_000]);
+            File.WriteAllBytes(big, new byte[1_600_000]);
+
+            var picked = Soyka.Core.Ai.AiRuntime.FindSmallestModel(new[] { root });
+            Assert.Equal(small, picked);
+
+            var all = Soyka.Core.Ai.AiRuntime.FindModels(new[] { root });
+            Assert.Equal(2, all.Count);
+            Assert.Equal(small, all[0].Path);
+            Assert.Equal(big, all[1].Path);
+            Assert.Equal("small", all[0].Name);
+
+            var args = Soyka.Core.Ai.AiRuntime.BuildServerArguments(picked!, 18080);
+            var list = args.ToList();
+            Assert.Equal(picked, list[list.IndexOf("-m") + 1]);
+            Assert.Contains("--device", list);
+            Assert.Contains("Vulkan0", list);
+            Assert.Equal("99", list[list.IndexOf("-ngl") + 1]);
+            Assert.Null(Soyka.Core.Ai.AiRuntime.FindServer(null, new[] { Path.Combine(root, "missing") }));
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
+    }
+}
+
+public class TabSleepPolicyTests
+{
+    [Theory]
+    [InlineData(null, 15)]
+    [InlineData("", 15)]
+    [InlineData("abc", 15)]
+    [InlineData("-5", 15)]
+    [InlineData("99999", 15)]
+    [InlineData("0", 0)]
+    [InlineData("5", 5)]
+    [InlineData(" 30 ", 30)]
+    [InlineData("60", 60)]
+    [InlineData("1", 1)]
+    public void ParsesMinutes(string? raw, int expected)
+    {
+        Assert.Equal(expected, TabSleepPolicy.ParseMinutes(raw));
+    }
+
+    [Fact]
+    public void TimeoutNullWhenDisabled()
+    {
+        Assert.Null(TabSleepPolicy.Timeout("0"));
+        Assert.Equal(TimeSpan.FromMinutes(15), TabSleepPolicy.Timeout(null));
+        Assert.Equal(TimeSpan.FromMinutes(5), TabSleepPolicy.Timeout("5"));
+    }
+
+    [Fact]
+    public void SleepsIdleBackgroundTab()
+    {
+        var now = new DateTime(2026, 12, 29, 12, 0, 0, DateTimeKind.Utc);
+        Assert.True(TabSleepPolicy.ShouldAutoSleep(TimeSpan.FromMinutes(15), now,
+            now.AddMinutes(-16), isActive: false, isPinned: false, isSleeping: false,
+            isAudible: false, isMuted: false));
+        Assert.False(TabSleepPolicy.ShouldAutoSleep(TimeSpan.FromMinutes(15), now,
+            now.AddMinutes(-14), isActive: false, isPinned: false, isSleeping: false,
+            isAudible: false, isMuted: false));
+    }
+
+    [Fact]
+    public void NeverSleepsActivePinnedSleepingOrAudible()
+    {
+        var now = new DateTime(2026, 12, 29, 12, 0, 0, DateTimeKind.Utc);
+        var old = now.AddHours(-1);
+        var threshold = TimeSpan.FromMinutes(15);
+
+        Assert.False(TabSleepPolicy.ShouldAutoSleep(threshold, now, old, true, false, false, false, false));
+        Assert.False(TabSleepPolicy.ShouldAutoSleep(threshold, now, old, false, true, false, false, false));
+        Assert.False(TabSleepPolicy.ShouldAutoSleep(threshold, now, old, false, false, true, false, false));
+        Assert.False(TabSleepPolicy.ShouldAutoSleep(threshold, now, old, false, false, false, true, false));
+        Assert.True(TabSleepPolicy.ShouldAutoSleep(threshold, now, old, false, false, false, true, true));
+        Assert.False(TabSleepPolicy.ShouldAutoSleep(TimeSpan.Zero, now, old, false, false, false, false, false));
+    }
+}
+
 public class BookmarkImporterTests
 {
     [Fact]
@@ -589,5 +686,189 @@ public class BookmarkImporterTests
         Assert.Equal("https://ya.ru", items[0].Url);
         Assert.Equal("Яндекс", items[0].Title);
         Assert.Equal("Хабр & всё", items[1].Title);
+    }
+}
+
+public class StoreHistoryFtsTests
+{
+    private static string TempDb(string tag) =>
+        Path.Combine(Path.GetTempPath(), $"soyka-fts-{tag}-{Guid.NewGuid():N}.db");
+
+    private static void Cleanup(string path)
+    {
+        foreach (var suffix in new[] { "", "-wal", "-shm" })
+        {
+            try { if (File.Exists(path + suffix)) File.Delete(path + suffix); } catch { }
+        }
+    }
+
+    [Fact]
+    public void FindsByTitleWordAndUrlDomain()
+    {
+        var path = TempDb("find");
+        try
+        {
+            var store = new Store(path);
+            store.AddVisit("https://example.com/recipes/pie", "Яблочный пирог");
+            store.AddVisit("https://ya.ru/news", "Новости дня");
+            store.AddVisit("https://habr.com/ru/articles/123", "Статья про C#");
+
+            var byTitle = store.History("пирог");
+            Assert.Single(byTitle);
+            Assert.Equal("https://example.com/recipes/pie", byTitle[0].Url);
+
+            var byDomain = store.History("ya.ru");
+            Assert.Single(byDomain);
+            Assert.Equal("https://ya.ru/news", byDomain[0].Url);
+
+            var byPartialHost = store.History("habr");
+            Assert.Single(byPartialHost);
+            Assert.Equal("https://habr.com/ru/articles/123", byPartialHost[0].Url);
+
+            var multiWord = store.History("яблочный пирог");
+            Assert.Single(multiWord);
+            Assert.Equal("https://example.com/recipes/pie", multiWord[0].Url);
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void UpdateTitleChangesSearchResults()
+    {
+        var path = TempDb("update");
+        try
+        {
+            var store = new Store(path);
+            store.AddVisit("https://example.com/page", "Старый заголовок");
+            Assert.Single(store.History("старый"));
+            Assert.Empty(store.History("новый"));
+
+            store.UpdateTitle("https://example.com/page", "Новый заголовок");
+            Assert.Empty(store.History("старый"));
+            var found = store.History("новый");
+            Assert.Single(found);
+            Assert.Equal("Новый заголовок", found[0].Title);
+
+            // AddVisit по тому же url тоже обновляет индекс.
+            store.AddVisit("https://example.com/page", "Свежий заголовок");
+            Assert.Empty(store.History("новый"));
+            Assert.Single(store.History("свежий"));
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void RemovedAndClearedEntriesDisappearFromSearch()
+    {
+        var path = TempDb("delete");
+        try
+        {
+            var store = new Store(path);
+            store.AddVisit("https://example.com/unique", "Уникальная запись");
+            store.AddVisit("https://ya.ru/", "Яндекс");
+            Assert.Single(store.History("уникальная"));
+
+            store.RemoveHistory("https://example.com/unique");
+            Assert.Empty(store.History("уникальная"));
+            Assert.Single(store.History("яндекс"));
+
+            store.ClearHistory();
+            Assert.Empty(store.History("яндекс"));
+            Assert.Empty(store.History());
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void SpecialCharactersAndQuotesDoNotBreakSearch()
+    {
+        var path = TempDb("special");
+        try
+        {
+            var store = new Store(path);
+            store.AddVisit("https://example.com/search?q=cats", "Кошки и собаки");
+            store.AddVisit("https://ya.ru/", "Яндекс");
+
+            var queries = new[]
+            {
+                "\"кошки\"", "кошки AND собаки", "OR", "NOT (собаки)", "example*", "-кошки +собаки",
+                "title:кошки", "кошки^2", "!!!", "\"\"\"", "*", "()", "a:b:c", "100%", "кошки' --",
+            };
+            foreach (var q in queries)
+            {
+                var result = store.History(q);
+                Assert.NotNull(result);
+            }
+
+            Assert.Single(store.History("\"кошки\""));
+            Assert.Single(store.History("кошки"));
+            Assert.Empty(store.History("!!!"));
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void EmptyQueryReturnsFreshHistoryInOrder()
+    {
+        var path = TempDb("fresh");
+        try
+        {
+            var store = new Store(path);
+            using (var db = new SqliteConnection($"Data Source={path};Cache=Shared"))
+            {
+                db.Open();
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = """
+                    INSERT INTO history(url, title, visited_at, visits) VALUES
+                      ('https://old.example/', 'Старая', 1000, 5),
+                      ('https://mid.example/', 'Средняя', 2000, 1),
+                      ('https://new.example/', 'Новая', 3000, 1);
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            var fresh = store.History("", 2);
+            Assert.Equal(2, fresh.Count);
+            Assert.Equal("https://new.example/", fresh[0].Url);
+            Assert.Equal("https://mid.example/", fresh[1].Url);
+            Assert.Single(store.History("средняя"));
+        }
+        finally { Cleanup(path); }
+    }
+
+    [Fact]
+    public void MigrationIndexesExistingHistoryRows()
+    {
+        var path = TempDb("migrate");
+        try
+        {
+            // Имитируем БД старой версии без FTS-таблицы.
+            using (var db = new SqliteConnection($"Data Source={path};Cache=Shared"))
+            {
+                db.Open();
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE history(
+                        id INTEGER PRIMARY KEY,
+                        url TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        visited_at INTEGER NOT NULL,
+                        visits INTEGER NOT NULL DEFAULT 1);
+                    INSERT INTO history(url, title, visited_at, visits)
+                    VALUES('https://old.example/archive', 'Архивная статья', 500, 2);
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            var store = new Store(path);
+            var found = store.History("архивная");
+            Assert.Single(found);
+            Assert.Equal("https://old.example/archive", found[0].Url);
+
+            // Триггеры продолжают поддерживать индекс после миграции.
+            store.AddVisit("https://new.example/", "Свежая новость");
+            Assert.Single(store.History("новость"));
+        }
+        finally { Cleanup(path); }
     }
 }

@@ -82,4 +82,26 @@ public class AdBlockerTests
         Assert.Contains(".ad-banner", css);
         Assert.Contains(".generic-ad", css);
     }
+
+    [Fact]
+    public void CosmeticTildeExcludesHostAndSubdomains()
+    {
+        var blocker = Load("~site.ru##.ad-banner\n##.generic-ad");
+        var onSite = blocker.CosmeticCss("site.ru");
+        Assert.DoesNotContain(".ad-banner", onSite);
+        Assert.Contains(".generic-ad", onSite);
+
+        Assert.DoesNotContain(".ad-banner", blocker.CosmeticCss("sub.site.ru"));
+        Assert.Contains(".ad-banner", blocker.CosmeticCss("other.ru"));
+    }
+
+    [Fact]
+    public void TokenRuleMatchesTokenInHost()
+    {
+        var blocker = Load("adserver");
+        Assert.True(blocker.IsBlocked(
+            new Uri("https://adserver.example.com/x.js"), "site.ru", RequestKind.Script));
+        Assert.False(blocker.IsBlocked(
+            new Uri("https://other.example.com/x.js"), "site.ru", RequestKind.Script));
+    }
 }

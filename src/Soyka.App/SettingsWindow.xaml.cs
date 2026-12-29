@@ -2,9 +2,11 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Windows;
+using System.Windows.Controls;
 using Microsoft.Win32;
 using Soyka.Core.Data;
 using Soyka.Core.Filtering;
+using Soyka.Core.Tabs;
 
 namespace Soyka;
 
@@ -39,14 +41,23 @@ public partial class SettingsWindow : Window
         ModeFull.Checked += (_, _) => SetMode(BlockerMode.Full);
 
         AutoFiltersCheck.IsChecked = _store.Get("filters.auto", "1") == "1";
+        var sleepMinutes = TabSleepPolicy.ParseMinutes(_store.Get("tabs.sleep_minutes", "15")).ToString();
+        foreach (var item in SleepCombo.Items.OfType<ComboBoxItem>())
+        {
+            if (string.Equals(item.Tag?.ToString(), sleepMinutes, StringComparison.Ordinal))
+                SleepCombo.SelectedItem = item;
+        }
+        if (SleepCombo.SelectedItem is null) SleepCombo.SelectedIndex = 1;
         GlobalHotkeyCheck.IsChecked = _store.Get("global.hotkey", "1") == "1";
         TrayCloseCheck.IsChecked = _store.Get("tray.close", "1") == "1";
         WarnDownloadsCheck.IsChecked = _store.Get("security.warn_downloads", "1") == "1";
         DntCheck.IsChecked = _store.Get("privacy.dnt", "1") == "1";
         SaveHistoryCheck.IsChecked = _store.Get("privacy.save_history", "1") == "1";
         SaveSessionCheck.IsChecked = _store.Get("privacy.save_session", "1") == "1";
+        SuggestCheck.IsChecked = _store.Get("privacy.suggest", "1") == "1";
         LogUrlsCheck.IsChecked = _store.Get("privacy.log_urls", "0") == "1";
         ClearOnExitCheck.IsChecked = _store.Get("privacy.clear_on_exit", "0") == "1";
+        BlockThirdPartyCookiesCheck.IsChecked = _store.Get("privacy.block_third_party_cookies", "1") == "1";
 
         ReloadPermissions();
         ReloadWorkspaces();
@@ -236,6 +247,15 @@ public partial class SettingsWindow : Window
         Hint.Text = on ? "Открытые вкладки будут запоминаться." : "Вкладки не сохраняются между запусками (session.json удаляется).";
     }
 
+    private void Suggest_Click(object sender, RoutedEventArgs e)
+    {
+        var on = SuggestCheck.IsChecked == true;
+        _store.Set("privacy.suggest", on ? "1" : "0");
+        Hint.Text = on
+            ? "Подсказки Яндекса включены: набранный текст отправляется в suggest.yandex.ru."
+            : "Подсказки Яндекса выключены; остаются только история и закладки.";
+    }
+
     private void LogUrls_Click(object sender, RoutedEventArgs e)
     {
         var on = LogUrlsCheck.IsChecked == true;
@@ -250,6 +270,15 @@ public partial class SettingsWindow : Window
         Hint.Text = on
             ? "При выходе cookie, кэш и данные сайтов будут очищены при следующем запуске."
             : "Данные сайтов при выходе очищаться не будут.";
+    }
+
+    private void BlockThirdPartyCookies_Click(object sender, RoutedEventArgs e)
+    {
+        var on = BlockThirdPartyCookiesCheck.IsChecked == true;
+        _store.Set("privacy.block_third_party_cookies", on ? "1" : "0");
+        Hint.Text = on
+            ? "Сторонние cookie будут блокироваться после перезапуска Сойки."
+            : "Блокировка сторонних cookie отключена — изменение вступит в силу после перезапуска Сойки.";
     }
 
     private void WarnDownloads_Click(object sender, RoutedEventArgs e)
@@ -321,6 +350,16 @@ public partial class SettingsWindow : Window
         Hint.Text = "Данные сайтов будут очищены после закрытия настроек.";
     }
 
+    private void SleepCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_store is null || SleepCombo.SelectedItem is not ComboBoxItem item) return;
+        var raw = item.Tag?.ToString() ?? "15";
+        _store.Set("tabs.sleep_minutes", raw);
+        Hint.Text = raw == "0"
+            ? "Автоусыпление фоновых вкладок выключено."
+            : $"Фоновые вкладки будут засыпать через {raw} мин без активности (вкладки со звуком не трогаем).";
+    }
+
     private void TrayClose_Click(object sender, RoutedEventArgs e)
     {
         var on = TrayCloseCheck.IsChecked == true;
@@ -385,6 +424,57 @@ public partial class SettingsWindow : Window
         catch (Exception ex)
         {
             Hint.Text = "Не удалось импортировать: " + ex.Message;
+        }
+    }
+
+    private void ExportProfileZip_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "Экспорт профиля Сойки",
+            Filter = "Архив профиля Сойки (*.zip)|*.zip",
+            DefaultExt = ".zip",
+            AddExtension = true,
+            FileName = $"soyka-profile-{App.ProfileId}-{DateTime.Now:yyyy-MM-dd}.zip",
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        try
+        {
+            var result = ProfileArchive.Export(App.Root, dialog.FileName);
+            Hint.Text = $"Профиль экспортирован: {dialog.FileName} ({result.Files} файлов, {result.Bytes / 1024} КБ). Кэш и cookie WebView2 не входят.";
+        }
+        catch (Exception ex)
+        {
+            Hint.Text = "Не удалось экспортировать профиль: " + ex.Message;
+        }
+    }
+
+    private void ImportProfileZip_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Импорт профиля Сойки",
+            Filter = "Архив профиля Сойки (*.zip)|*.zip|Все файлы (*.*)|*.*",
+            CheckFileExists = true,
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        var answer = MessageBox.Show(this,
+            "Импортировать профиль из ZIP?\n\nТекущие данные профиля (история, закладки, заметки, настройки, сессия, фильтры) будут заменены. Cookie и кэш сайтов не меняются. После импорта перезапустите Сойку.",
+            "Сойка — профиль",
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Warning);
+        if (answer != MessageBoxResult.OK) return;
+
+        try
+        {
+            var result = ProfileArchive.Import(dialog.FileName, App.Root);
+            Hint.Text = $"Профиль импортирован: {result.Files} файлов. Перезапустите Сойку, чтобы изменения вступили в силу.";
+        }
+        catch (Exception ex)
+        {
+            Hint.Text = "Не удалось импортировать профиль: " + ex.Message;
         }
     }
 

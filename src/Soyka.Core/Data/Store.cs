@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
@@ -55,6 +56,7 @@ public sealed record BackupNote(string Url, string Title, string Body, long Crea
 public sealed class Store
 {
     private readonly string _path;
+    private bool _historyFtsReady;
 
     public Store(string path)
     {
@@ -156,6 +158,88 @@ public sealed class Store
             CREATE INDEX IF NOT EXISTS ix_reading_time ON reading_items(created_at DESC);
             """;
         cmd.ExecuteNonQuery();
+        EnsureHistoryFts(db);
+    }
+
+    /// <summary>
+    /// Создаёт FTS5-индекс по истории и триггеры синхронизации. Если сборка SQLite
+    /// не поддерживает FTS5, индекс не создаётся, а поиск работает через LIKE.
+    /// </summary>
+    private void EnsureHistoryFts(SqliteConnection db)
+    {
+        _historyFtsReady = false;
+        try
+        {
+            using var tx = db.BeginTransaction();
+
+            using (var cmd = db.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+                        title, url,
+                        content='history',
+                        content_rowid='id',
+                        tokenize='unicode61 remove_diacritics 2');
+
+                    CREATE TRIGGER IF NOT EXISTS history_fts_ai AFTER INSERT ON history BEGIN
+                        INSERT INTO history_fts(rowid, title, url) VALUES (new.id, new.title, new.url);
+                    END;
+
+                    CREATE TRIGGER IF NOT EXISTS history_fts_ad AFTER DELETE ON history BEGIN
+                        INSERT INTO history_fts(history_fts, rowid, title, url)
+                        VALUES('delete', old.id, old.title, old.url);
+                    END;
+
+                    CREATE TRIGGER IF NOT EXISTS history_fts_au AFTER UPDATE OF title, url ON history BEGIN
+                        INSERT INTO history_fts(history_fts, rowid, title, url)
+                        VALUES('delete', old.id, old.title, old.url);
+                        INSERT INTO history_fts(rowid, title, url) VALUES (new.id, new.title, new.url);
+                    END;
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            // Первичное наполнение индекса существующими записями (один раз при миграции).
+            string? marker;
+            using (var check = db.CreateCommand())
+            {
+                check.Transaction = tx;
+                check.CommandText = "SELECT value FROM settings WHERE key = 'schema.history_fts'";
+                marker = check.ExecuteScalar() as string;
+            }
+
+            if (marker != "1")
+            {
+                using var rebuild = db.CreateCommand();
+                rebuild.Transaction = tx;
+                rebuild.CommandText = """
+                    INSERT INTO history_fts(history_fts) VALUES('rebuild');
+                    INSERT INTO settings(key, value) VALUES('schema.history_fts', '1')
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                    """;
+                rebuild.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+            _historyFtsReady = true;
+        }
+        catch (SqliteException)
+        {
+            _historyFtsReady = false;
+            // Если таблица не создалась, триггеров тоже быть не должно.
+            try
+            {
+                using var cleanup = db.CreateCommand();
+                cleanup.CommandText = """
+                    DROP TRIGGER IF EXISTS history_fts_ai;
+                    DROP TRIGGER IF EXISTS history_fts_ad;
+                    DROP TRIGGER IF EXISTS history_fts_au;
+                    """;
+                cleanup.ExecuteNonQuery();
+            }
+            catch (SqliteException) { }
+        }
     }
 
     private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -194,27 +278,84 @@ public sealed class Store
     public IReadOnlyList<HistoryEntry> History(string query = "", int limit = 200)
     {
         using var db = Open();
-        using var cmd = db.CreateCommand();
         if (string.IsNullOrWhiteSpace(query))
         {
+            using var cmd = db.CreateCommand();
             cmd.CommandText = "SELECT url, title, visited_at, visits FROM history ORDER BY visited_at DESC LIMIT $n";
+            cmd.Parameters.AddWithValue("$n", limit);
+            return ReadHistory(cmd);
         }
-        else
-        {
-            cmd.CommandText = """
-                SELECT url, title, visited_at, visits FROM history
-                WHERE title LIKE $q OR url LIKE $q
-                ORDER BY visits DESC, visited_at DESC LIMIT $n
-                """;
-            cmd.Parameters.AddWithValue("$q", "%" + query.Trim() + "%");
-        }
-        cmd.Parameters.AddWithValue("$n", limit);
 
+        var ftsQuery = BuildFtsQuery(query);
+        if (_historyFtsReady && ftsQuery.Length > 0)
+        {
+            try
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = """
+                    SELECT h.url, h.title, h.visited_at, h.visits
+                    FROM history_fts
+                    JOIN history h ON h.id = history_fts.rowid
+                    WHERE history_fts MATCH $q
+                    ORDER BY bm25(history_fts), h.visits DESC, h.visited_at DESC
+                    LIMIT $n
+                    """;
+                cmd.Parameters.AddWithValue("$q", ftsQuery);
+                cmd.Parameters.AddWithValue("$n", limit);
+                var found = ReadHistory(cmd);
+                if (found.Count > 0) return found;
+            }
+            catch (SqliteException)
+            {
+                // Повреждённый или недоступный индекс — уходим в LIKE-поиск ниже.
+            }
+        }
+
+        using var like = db.CreateCommand();
+        like.CommandText = """
+            SELECT url, title, visited_at, visits FROM history
+            WHERE title LIKE $q OR url LIKE $q
+            ORDER BY visits DESC, visited_at DESC LIMIT $n
+            """;
+        like.Parameters.AddWithValue("$q", "%" + query.Trim() + "%");
+        like.Parameters.AddWithValue("$n", limit);
+        return ReadHistory(like);
+    }
+
+    private static List<HistoryEntry> ReadHistory(SqliteCommand cmd)
+    {
         var result = new List<HistoryEntry>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
             result.Add(new HistoryEntry(reader.GetString(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt32(3)));
         return result;
+    }
+
+    /// <summary>
+    /// Превращает пользовательский ввод в безопасный запрос FTS5: только буквы и цифры
+    /// становятся токенами в кавычках с префиксным «*», операторы FTS не попадают в запрос.
+    /// </summary>
+    private static string BuildFtsQuery(string query)
+    {
+        const int maxTokens = 8;
+        var tokens = new List<string>();
+        var current = new StringBuilder();
+        foreach (var ch in query)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                current.Append(ch);
+            }
+            else if (current.Length > 0)
+            {
+                tokens.Add(current.ToString());
+                current.Clear();
+                if (tokens.Count >= maxTokens) break;
+            }
+        }
+        if (current.Length > 0 && tokens.Count < maxTokens) tokens.Add(current.ToString());
+        if (tokens.Count == 0) return "";
+        return string.Join(" AND ", tokens.Select(t => "\"" + t + "\"*"));
     }
 
     public IReadOnlyList<TopSite> TopSites(int limit = 8)

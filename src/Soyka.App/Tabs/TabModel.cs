@@ -65,7 +65,8 @@ public sealed class TabModel : ObservableObject
         }
     }
 
-    public string TooltipTitle => $"{Title}\n{DisplayUrl}";
+    public string TooltipTitle => $"{Title}\n{DisplayUrl}"
+        + (_isMuted ? "\nзвук выключен" : _isAudible ? "\nиграет звук" : "");
 
     private ImageSource? _favicon;
     public ImageSource? Favicon
@@ -146,6 +147,39 @@ public sealed class TabModel : ObservableObject
         get => _isSleeping;
         set => Set(ref _isSleeping, value);
     }
+
+    private bool _isAudible;
+    public bool IsAudible
+    {
+        get => _isAudible;
+        set
+        {
+            if (Set(ref _isAudible, value))
+            {
+                Raise(nameof(AudioGlyph));
+                Raise(nameof(HasAudio));
+                Raise(nameof(TooltipTitle));
+            }
+        }
+    }
+
+    private bool _isMuted;
+    public bool IsMuted
+    {
+        get => _isMuted;
+        set
+        {
+            if (Set(ref _isMuted, value))
+            {
+                Raise(nameof(AudioGlyph));
+                Raise(nameof(HasAudio));
+                Raise(nameof(TooltipTitle));
+            }
+        }
+    }
+
+    public bool HasAudio => _isAudible || _isMuted;
+    public string AudioGlyph => _isMuted ? "\uE74F" : _isAudible ? "\uE767" : "";
 
     private bool _isBookmarked;
     public bool IsBookmarked

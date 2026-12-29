@@ -163,17 +163,60 @@ public sealed class AdBlocker
                 return;
             }
 
-            foreach (var domain in domainsPart.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            var positives = new List<string>();
+            var negatives = new List<string>();
+            foreach (var rawDomain in domainsPart.Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
-                var clean = domain.Trim().TrimStart('~');
+                var domainToken = rawDomain.Trim();
+                if (domainToken.Length == 0) continue;
+                var negated = domainToken.StartsWith('~');
+                var clean = (negated ? domainToken[1..] : domainToken).Trim().ToLowerInvariant();
                 if (clean.Length == 0) continue;
-                var target = isException ? _cosmeticExceptions : _cosmetic;
+                if (negated) negatives.Add(clean); else positives.Add(clean);
+            }
+            if (positives.Count == 0 && negatives.Count == 0) return;
+
+            // ~example.com##.ad — общее правило, исключённое для example.com (и поддоменов)
+            if (!isException && positives.Count == 0)
+            {
+                lock (_sync)
+                {
+                    if (!_genericCosmetic.Contains(selector))
+                    {
+                        _genericCosmetic.Add(selector);
+                        CosmeticCount++;
+                    }
+                    foreach (var neg in negatives)
+                    {
+                        if (!_cosmeticExceptions.TryGetValue(neg, out var excludedList))
+                            _cosmeticExceptions[neg] = excludedList = new List<string>();
+                        if (!excludedList.Contains(selector)) excludedList.Add(selector);
+                    }
+                }
+                return;
+            }
+
+            var target = isException ? _cosmeticExceptions : _cosmetic;
+            foreach (var clean in positives)
+            {
                 lock (_sync)
                 {
                     if (!target.TryGetValue(clean, out var list))
                         target[clean] = list = new List<string>();
                     if (!isException && !list.Contains(selector)) CosmeticCount++;
                     if (!list.Contains(selector)) list.Add(selector);
+                }
+            }
+            if (!isException)
+            {
+                lock (_sync)
+                {
+                    foreach (var neg in negatives)
+                    {
+                        if (!_cosmeticExceptions.TryGetValue(neg, out var excludedList))
+                            _cosmeticExceptions[neg] = excludedList = new List<string>();
+                        if (!excludedList.Contains(selector)) excludedList.Add(selector);
+                    }
                 }
             }
             return;
@@ -224,7 +267,7 @@ public sealed class AdBlocker
         {
             try
             {
-                rule.Pattern = new Regex(ruleText[1..^1], RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(10));
+                        rule.Pattern = new Regex(ruleText[1..^1], RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(10));
                 rule.Literal = LongestLiteral(ruleText[1..^1]);
             }
             catch
@@ -257,7 +300,7 @@ public sealed class AdBlocker
                     var regexBody = "^https?://([a-z0-9-]+\\.)*" + Regex.Escape(host) + Regex.Escape(rest).Replace("\\^", "[^a-z0-9._%-]").Replace("\\*", ".*");
                     try
                     {
-                        rule.Pattern = new Regex(regexBody, RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(10));
+                        rule.Pattern = new Regex(regexBody, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(10));
                         rule.Literal = LongestLiteral(rest);
                     }
                     catch
@@ -622,7 +665,7 @@ public sealed class AdBlocker
         }
         if (rule.Host is not null && !MatchesDomain(host, rule.Host)) return false;
         if (rule.Path is not null && !pathAndQuery.Contains(rule.Path, StringComparison.Ordinal)) return false;
-        if (rule.Token is not null && !pathAndQuery.Contains(rule.Token, StringComparison.Ordinal)) return false;
+        if (rule.Token is not null && !(host + pathAndQuery).Contains(rule.Token, StringComparison.Ordinal)) return false;
         return true;
     }
 

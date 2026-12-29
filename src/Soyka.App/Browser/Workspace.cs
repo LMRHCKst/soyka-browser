@@ -12,11 +12,12 @@ using Microsoft.Web.WebView2.Wpf;
 using Soyka.Core.Data;
 using Soyka.Core.Filtering;
 using Soyka.Core.Security;
+using Soyka.Core.Tabs;
 using Soyka.Tabs;
 
 namespace Soyka.Browser;
 
-public sealed record SessionTab(string Url, string Title, bool Pinned, string GroupColor = "");
+public sealed record SessionTab(string Url, string Title, bool Pinned, string GroupColor = "", bool Muted = false);
 
 /// <summary>Вкладки, их движки, блокировщик и сессия. Всё, что между окном и WebView2.</summary>
 public sealed class Workspace
@@ -26,14 +27,12 @@ public sealed class Workspace
 
     private readonly Grid _host;
     private readonly Store _store;
-    private readonly AdBlocker _blocker;
     private readonly string _sessionPath;
 
-    public Workspace(Grid host, Store store, AdBlocker blocker, string sessionPath)
+    public Workspace(Grid host, Store store, string sessionPath)
     {
         _host = host;
         _store = store;
-        _blocker = blocker;
         _sessionPath = sessionPath;
     }
 
@@ -347,6 +346,11 @@ public sealed class Workspace
 
         core.SourceChanged += (_, _) => tab.Url = core.Source;
 
+        core.IsDocumentPlayingAudioChanged += (_, _) => tab.IsAudible = core.IsDocumentPlayingAudio;
+        core.IsMutedChanged += (_, _) => tab.IsMuted = core.IsMuted;
+        try { core.IsMuted = tab.IsMuted; } catch (Exception ex) { App.Log("mute: " + ex.Message); }
+        tab.IsAudible = core.IsDocumentPlayingAudio;
+
         core.DocumentTitleChanged += (_, _) =>
         {
             tab.Title = core.DocumentTitle;
@@ -543,15 +547,11 @@ public sealed class Workspace
                     if (Mode != BlockerMode.Full) return;
                     if (host is not null && IsSiteAllowed?.Invoke(host) == true) return;
 
-                    string css;
+                    var css = "";
                     if (Native is { Loaded: true })
                     {
                         css = Native.CosmeticCss(core.Source, out var scriptlets);
                         tab.CosmeticScript = scriptlets;
-                    }
-                    else
-                    {
-                        css = _blocker.CosmeticCss(host);
                     }
                     if (css.Length > 80_000)
                     {
@@ -648,19 +648,15 @@ public sealed class Workspace
 
             var kind = KindOf(e.ResourceContext);
             var native = Native is { Loaded: true };
-            var blocked = native
-                ? Native!.IsBlocked(uri, documentHost, kind)
-                : _blocker.IsBlocked(uri, documentHost, kind, hostRulesOnly: Mode == BlockerMode.Domains);
+            if (!native || !Native!.IsBlocked(uri, documentHost, kind)) return;
 
-            if (!blocked) return;
+            if (tab.BlockedCount < 6) App.Log($"block {PrivacyGuard.ForLog(uri.AbsoluteUri, App.LogUrls)} kind={kind} engine=rust rule={Native!.LastRule}");
 
-            if (tab.BlockedCount < 6) App.Log($"block {PrivacyGuard.ForLog(uri.AbsoluteUri, App.LogUrls)} kind={kind} engine={(native ? "rust" : "managed")} rule={Native?.LastRule}");
-
-            var rule = native ? Native!.LastRule : _blocker.LastMatch;
+            var rule = Native!.LastRule;
             tab.BlockedLog.Insert(0, new BlockedEntry(uri.AbsoluteUri, kind.ToString(), rule, DateTime.Now));
             while (tab.BlockedLog.Count > 300) tab.BlockedLog.RemoveAt(tab.BlockedLog.Count - 1);
 
-            if (native && Native!.LastRedirect is { Length: > 0 } redirectBody)
+            if (Native!.LastRedirect is { Length: > 0 } redirectBody)
             {
                 var bytes = System.Text.Encoding.UTF8.GetBytes(redirectBody);
                 e.Response = App.WebEnvironment!.CreateWebResourceResponse(
@@ -801,18 +797,36 @@ public sealed class Workspace
         }
 
         tab.IsSleeping = true;
+        tab.IsAudible = false;
     }
+
+    public void SetMuted(TabModel tab, bool muted)
+    {
+        tab.IsMuted = muted;
+        try
+        {
+            if (tab.Core is { } core) core.IsMuted = muted;
+        }
+        catch (Exception ex)
+        {
+            App.Log("mute: " + ex.Message);
+        }
+    }
+
+    public void ToggleMuted(TabModel tab) => SetMuted(tab, !tab.IsMuted);
 
     public int SleepIdle(TimeSpan idle)
     {
+        if (idle <= TimeSpan.Zero) return 0;
         var now = DateTime.UtcNow;
         var slept = 0;
         foreach (var tab in Tabs.ToList())
         {
-            if (tab.IsSleeping || tab.IsPinned || ReferenceEquals(tab, Active)) continue;
-            if (now - tab.LastActiveAt < idle) continue;
+            if (!TabSleepPolicy.ShouldAutoSleep(idle, now, tab.LastActiveAt,
+                    ReferenceEquals(tab, Active), tab.IsPinned, tab.IsSleeping, tab.IsAudible, tab.IsMuted))
+                continue;
             Sleep(tab);
-            slept++;
+            if (tab.IsSleeping) slept++;
         }
         return slept;
     }
@@ -1128,7 +1142,7 @@ public sealed class Workspace
         {
             var list = Tabs
                 .Where(t => !string.IsNullOrWhiteSpace(t.Url) && !t.Url.StartsWith(NewTabUrl, StringComparison.OrdinalIgnoreCase))
-                .Select(t => new SessionTab(t.Url, t.Title, t.IsPinned, t.GroupColor))
+                .Select(t => new SessionTab(t.Url, t.Title, t.IsPinned, t.GroupColor, t.IsMuted))
                 .ToList();
 
             var activeIndex = Active is null ? 0 : Tabs.IndexOf(Active);
@@ -1160,6 +1174,7 @@ public sealed class Workspace
                 tab.IsPinned = BoolOf(item, "pinned");
                 // цвет стаи из session.json проходит белый список палитры в TabModel
                 tab.GroupColor = StringOf(item, "groupColor") ?? "";
+                SetMuted(tab, BoolOf(item, "muted"));
                 first = false;
             }
 

@@ -14,10 +14,12 @@ using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 using Soyka.Browser;
+using Soyka.Core.Ai;
 using Soyka.Core.Data;
 using Soyka.Core.Filtering;
 using Soyka.Core.Search;
 using Soyka.Core.Security;
+using Soyka.Core.Tabs;
 using Soyka.Infrastructure;
 using Soyka.Models;
 using System.Text.Json;
@@ -30,7 +32,6 @@ namespace Soyka;
 public partial class MainWindow : Window
 {
     private readonly Store _store;
-    private readonly AdBlocker _blocker;
     private readonly Workspace _ws;
     private readonly SuggestClient _suggest = new();
 
@@ -54,6 +55,7 @@ public partial class MainWindow : Window
     private bool _hotkeyRegistered;
     private TrayIcon? _trayIcon;
     private bool _exitRequested;
+    private bool _shutdownCompleted;
     private static readonly Brush SecureBrush = new SolidColorBrush(Color.FromRgb(0x0F, 0x7B, 0x45));
     private static readonly Brush InsecureBrush = new SolidColorBrush(Color.FromRgb(0xC2, 0x3B, 0x22));
     private static readonly (string Hex, string Name)[] GroupPaletteNames =
@@ -85,6 +87,13 @@ public partial class MainWindow : Window
 
     private sealed record CommandEntry(string Id, string Title, string Hint, string Glyph, Action Run);
 
+    private readonly LocalAiService _ai = new();
+    private readonly ObservableCollection<AiChatMessage> _aiMessages = new();
+    private readonly List<AiChatTurn> _aiHistory = new();
+    private bool _aiBusy;
+    private bool _suppressAiModelSelection;
+    private Task? _aiInitTask;
+
     private enum PanelKind
     {
         None,
@@ -93,6 +102,7 @@ public partial class MainWindow : Window
         Downloads,
         Notes,
         Reading,
+        Ai,
         Tabs,
         Blocked,
     }
@@ -111,7 +121,6 @@ public partial class MainWindow : Window
         _store = new Store(Path.Combine(App.Root, "soyka.db"));
         ApplyPrivacySettings();
 
-        _blocker = new AdBlocker();
         var userFilters = Path.Combine(App.Root, "filters");
         Directory.CreateDirectory(userFilters);
 
@@ -129,17 +138,13 @@ public partial class MainWindow : Window
 
         var filtersWatch = System.Diagnostics.Stopwatch.StartNew();
         _native = NativeFilterEngine.TryCreate(userFilters, Path.Combine(App.Root, "filters.cache"), out var nativeStatus);
-        if (_native is null)
-        {
-            _blocker.LoadFromDirectory(Path.Combine(AppContext.BaseDirectory, "assets", "filters"));
-            _blocker.LoadFromDirectory(userFilters);
-            nativeStatus = "managed fallback";
-        }
         filtersWatch.Stop();
-        App.Log($"filters: engine={(nativeStatus.Length > 0 ? nativeStatus : "managed")}, " +
-                $"правил {_blocker.BlockRuleCount}, {filtersWatch.ElapsedMilliseconds} мс");
+        if (_native is { Loaded: true })
+            App.Log($"filters: engine=adblock-rust, lists={_native.ListFiles}, {filtersWatch.ElapsedMilliseconds} мс");
+        else
+            App.Log("filters: adblock-rust unavailable: " + nativeStatus);
 
-        _ws = new Workspace(BrowserHost, _store, _blocker, Path.Combine(App.Root, "session.json"));
+        _ws = new Workspace(BrowserHost, _store, Path.Combine(App.Root, "session.json"));
         _ws.ActiveChanged += OnActiveChanged;
         _ws.TabsChanged += UpdateChrome;
         _ws.Status += UpdateStatus;
@@ -172,6 +177,7 @@ public partial class MainWindow : Window
         TabList.ItemsSource = _ws.Tabs;
         SuggestList.ItemsSource = _suggestions;
         SideList.ItemsSource = _panelItems;
+        AiMessagesList.ItemsSource = _aiMessages;
         PaletteList.ItemsSource = _paletteItems;
         PalettePopup.Closed += (_, _) =>
         {
@@ -187,7 +193,9 @@ public partial class MainWindow : Window
 
         _sleepTimer.Tick += (_, _) =>
         {
-            var slept = _ws.SleepIdle(TimeSpan.FromMinutes(15));
+            var timeout = TabSleepPolicy.Timeout(_store.Get("tabs.sleep_minutes", "15"));
+            if (timeout is not { } idle) return;
+            var slept = _ws.SleepIdle(idle);
             if (slept > 0) UpdateChrome();
         };
         _sleepTimer.Start();
@@ -241,15 +249,28 @@ public partial class MainWindow : Window
     private void ExitFromTray()
     {
         _exitRequested = true;
-        if (!IsVisible) Show();
-        Close();
+        // выходим из нативного WndProc трея через Dispatcher и явно завершаем приложение,
+        // иначе скрытое окно может не закрыться по Close()
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            PerformShutdownCleanup();
+            try { Close(); } catch { }
+            try { Application.Current?.Shutdown(); } catch { }
+        }), DispatcherPriority.Normal);
     }
 
     /// <summary>Закрыть по-настоящему, даже если включено сворачивание в трей.</summary>
     public void ForceClose()
     {
         _exitRequested = true;
-        Close();
+        void Exit()
+        {
+            PerformShutdownCleanup();
+            try { Close(); } catch { }
+            try { Application.Current?.Shutdown(); } catch { }
+        }
+        if (Dispatcher.CheckAccess()) Exit();
+        else Dispatcher.BeginInvoke(new Action(Exit));
     }
 
     private void ApplyGlobalHotkey()
@@ -329,6 +350,13 @@ public partial class MainWindow : Window
             return;
         }
 
+        PerformShutdownCleanup();
+    }
+
+    private void PerformShutdownCleanup()
+    {
+        if (_shutdownCompleted) return;
+        _shutdownCompleted = true;
         try
         {
             if (_hotkeyRegistered && _hotkeyHwnd != IntPtr.Zero)
@@ -358,6 +386,7 @@ public partial class MainWindow : Window
             }
             SaveBounds();
             _ws.Shutdown();
+            try { _ai.Dispose(); } catch { }
         }
         catch (Exception ex)
         {
@@ -613,277 +642,150 @@ public partial class MainWindow : Window
         if (_panel == PanelKind.Bookmarks) FillPanel(PanelKind.Bookmarks);
     }
 
-    // ================= адресная строка =================
+    // ---------- разделение экрана ----------
 
-    private void FocusAddress()
+    private void RefreshAiModels(string? preferredPath = null)
     {
-        AddressBar.Focus();
-        AddressBar.SelectAll();
-    }
-
-    private void AddressBar_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
-    {
-        _addressFocused = true;
-        _addressTyping = false;
-        AddressPlaceholder.Visibility = Visibility.Collapsed;
-        AddressBar.SelectAll();
-        _suggestTimer.Stop();
-        _suggestTimer.Start();
-    }
-
-    private void AddressBar_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
-    {
-        _addressFocused = false;
-        _addressTyping = false;
-        SuggestPopup.IsOpen = false;
-        SyncAddressBar();
-    }
-
-    private void AddressBar_TextChanged(object sender, TextChangedEventArgs e)
-    {
-        UpdateAddressPlaceholder();
-        if (_suppressAddress) return;
-        _addressTyping = true;
-        _suggestTimer.Stop();
-        _suggestTimer.Start();
-    }
-
-    /// <summary>Показывает адрес активной вкладки, не мешая пользователю печатать.</summary>
-    private void SyncAddressBar()
-    {
-        var tab = _ws.Active;
-        var text = tab is null ? "" : DisplayAddress(tab);
-        if (string.Equals(AddressBar.Text, text, StringComparison.Ordinal)) return;
-
-        _suppressAddress = true;
-        AddressBar.Text = text;
-        _suppressAddress = false;
-        UpdateAddressPlaceholder();
-    }
-
-    private static string DisplayAddress(TabModel tab) =>
-        tab.Url.StartsWith(Workspace.NewTabUrl, StringComparison.OrdinalIgnoreCase) ||
-        tab.Url.StartsWith(Workspace.ReaderUrl, StringComparison.OrdinalIgnoreCase) ? "" : tab.DisplayUrl;
-
-    private void UpdateAddressPlaceholder() =>
-        AddressPlaceholder.Visibility = string.IsNullOrEmpty(AddressBar.Text) && !_addressFocused
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-    private void AddressBar_KeyDown(object sender, KeyEventArgs e)
-    {
-        switch (e.Key)
+        _suppressAiModelSelection = true;
+        try
         {
-            case Key.Enter:
-                CommitAddress();
-                e.Handled = true;
-                break;
-            case Key.Escape:
-                SuggestPopup.IsOpen = false;
-                _addressTyping = false;
-                _suppressAddress = true;
-                AddressBar.Text = _ws.Active is null ? "" : DisplayAddress(_ws.Active);
-                _suppressAddress = false;
-                UpdateAddressPlaceholder();
-                _ws.Active?.View.Focus();
-                e.Handled = true;
-                break;
-            case Key.Down:
-                MoveSuggestion(1);
-                e.Handled = true;
-                break;
-            case Key.Up:
-                MoveSuggestion(-1);
-                e.Handled = true;
-                break;
-            case Key.Tab:
-                SuggestPopup.IsOpen = false;
-                break;
+            var models = _ai.RefreshModels(preferredPath ?? _store.Get("ai.model", ""));
+            AiModelCombo.ItemsSource = models;
+            AiModelCombo.SelectedItem = models.FirstOrDefault(m =>
+                string.Equals(m.Path, _ai.SelectedModelPath, StringComparison.OrdinalIgnoreCase));
+            if (models.Count == 0)
+            {
+                AiStatus.Text = "Модели не найдены: положи .gguf в LM Studio или %LOCALAPPDATA%\\Soyka\\ai\\models";
+            }
+            else if (!_ai.IsReady)
+            {
+                AiStatus.Text = $"Модель: {_ai.ModelName} · Vulkan0 GPU";
+            }
+        }
+        finally
+        {
+            _suppressAiModelSelection = false;
         }
     }
 
-    private void MoveSuggestion(int delta)
+    private void AiModelCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_suggestions.Count == 0) return;
-        var index = SuggestList.SelectedIndex;
-        index = index < 0 ? (delta > 0 ? 0 : _suggestions.Count - 1) : (index + delta + _suggestions.Count) % _suggestions.Count;
-        SuggestList.SelectedIndex = index;
-        SuggestList.ScrollIntoView(SuggestList.SelectedItem);
+        if (_suppressAiModelSelection || _aiBusy) return;
+        if (AiModelCombo.SelectedItem is not AiModelInfo model) return;
+        if (!_ai.SelectModel(model)) return;
+        _store.Set("ai.model", model.Path);
+        AiStatus.Text = $"Выбрана модель {model.Name} · загружаю на Vulkan0…";
+        _ = EnsureAiReadyAsync();
     }
 
-    private void CommitAddress()
+    private void AiModelsRefresh_Click(object sender, RoutedEventArgs e)
     {
-        var text = AddressBar.Text.Trim();
+        if (_aiBusy) return;
+        RefreshAiModels(_store.Get("ai.model", ""));
+        if (_ai.Models.Count > 0)
+        {
+            AiStatus.Text = $"Найдено моделей: {_ai.Models.Count} · {_ai.ModelName}";
+            _ = EnsureAiReadyAsync();
+        }
+    }
+
+    private async Task<bool> EnsureAiReadyAsync()
+    {
+        if (_ai.Models.Count == 0) RefreshAiModels();
+        if (_ai.IsReady)
+        {
+            AiStatus.Text = _ai.StatusText;
+            return true;
+        }
+        if (_aiInitTask is null || _aiInitTask.IsCompleted)
+            _aiInitTask = RunAiInitAsync();
+        await _aiInitTask;
+        return _ai.IsReady;
+    }
+
+    private async Task RunAiInitAsync()
+    {
+        try
+        {
+            AiStatus.Text = "Подключаю локальную модель…";
+            await _ai.EnsureReadyAsync(message => Dispatcher.Invoke(() => AiStatus.Text = message));
+            AiStatus.Text = _ai.IsReady ? _ai.StatusText : "ИИ: " + _ai.LastError;
+        }
+        catch (Exception ex)
+        {
+            AiStatus.Text = "ИИ: " + ex.Message;
+        }
+    }
+
+    private async void AiSend_Click(object sender, RoutedEventArgs e) => await SendAiPromptAsync(AiInput.Text);
+
+    private async void AiInput_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && !Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
+        {
+            e.Handled = true;
+            await SendAiPromptAsync(AiInput.Text);
+        }
+    }
+
+    private async Task SendAiPromptAsync(string? raw)
+    {
+        if (_aiBusy) return;
+        var text = (raw ?? "").Trim();
         if (text.Length == 0) return;
 
-        var target = (SuggestList.SelectedItem as Suggestion)?.Url;
-        target ??= Omnibox.Resolve(text).Target;
-        if (string.IsNullOrWhiteSpace(target)) return;
-
-        SuggestPopup.IsOpen = false;
-        _addressTyping = false;
-        _ws.Navigate(target);
-        _ws.Active?.View.Focus();
-    }
-
-    private void SuggestList_Click(object sender, MouseButtonEventArgs e)
-    {
-        if (SuggestList.SelectedItem is Suggestion suggestion)
-        {
-            _ws.Navigate(suggestion.Url);
-            SuggestPopup.IsOpen = false;
-            _ws.Active?.View.Focus();
-        }
-    }
-
-    private async Task RebuildSuggestionsAsync()
-    {
-        var text = AddressBar.Text.Trim();
-        _suggestions.Clear();
-        SuggestList.SelectedIndex = -1;
-
-        if (text.Length == 0 || !_addressFocused)
-        {
-            SuggestPopup.IsOpen = false;
-            return;
-        }
-
-        var resolved = Omnibox.Resolve(text);
-        if (resolved.IsUrl)
-        {
-            _suggestions.Add(new Suggestion(text, "перейти", resolved.Target, "\uE774", false));
-        }
-        else
-        {
-            _suggestions.Add(new Suggestion("Найти: " + text, "Яндекс", resolved.Target, "\uE721", true));
-        }
-
-        foreach (var item in _store.History(text, 6))
-            _suggestions.Add(new Suggestion(string.IsNullOrWhiteSpace(item.Title) ? item.Url : item.Title,
-                "история", item.Url, "\uE81C", false));
-
-        foreach (var bookmark in _store.Bookmarks()
-                     .Where(b => b.Title.Contains(text, StringComparison.OrdinalIgnoreCase)
-                                 || b.Url.Contains(text, StringComparison.OrdinalIgnoreCase))
-                     .Take(4))
-            _suggestions.Add(new Suggestion(bookmark.Title, "закладка", bookmark.Url, "\uE734", false));
-
-        if (!resolved.IsUrl && text.Length >= 2 && !text.StartsWith('!'))
-        {
-            _suggestCts?.Cancel();
-            _suggestCts = new CancellationTokenSource();
-            var token = _suggestCts.Token;
-
-            try
-            {
-                var remote = await _suggest.GetAsync(text, token);
-                if (token.IsCancellationRequested) return;
-
-                foreach (var item in remote.Take(6))
-                {
-                    _suggestions.Add(new Suggestion(item, "Яндекс",
-                        string.Format(Omnibox.DefaultSearch, Uri.EscapeDataString(item)), "\uE721", true));
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-        }
-
-        SuggestPopup.IsOpen = _addressFocused && _suggestions.Count > 0;
-    }
-
-    // ---------- режим чтения и разделение экрана ----------
-
-    private async void OpenReader()
-    {
-        var tab = _ws.Active;
-        if (tab?.Core is null) return;
-
+        _aiBusy = true;
+        AiSendButton.IsEnabled = false;
+        AiInput.IsEnabled = false;
+        AiModelCombo.IsEnabled = false;
+        AiModelsRefreshButton.IsEnabled = false;
         try
         {
-            UpdateStatus("Готовлю режим чтения…");
-            var result = await ReaderService.ExtractAsync(tab.Core);
-            if (!result.Ok)
+            AppendAiMessage(new AiChatMessage(true, text));
+            _aiHistory.Add(new AiChatTurn("user", text));
+            AiInput.Text = "";
+
+            if (!await EnsureAiReadyAsync())
             {
-                UpdateStatus("Режим чтения: " + result.Reason);
+                AiStatus.Text = "ИИ: " + _ai.LastError;
                 return;
             }
 
-            await _ws.OpenReaderAsync(result.Title, result.Html, result.Source);
-            UpdateStatus("Режим чтения открыт");
+            AiStatus.Text = $"Думаю… ({_ai.ModelName}, Vulkan0 GPU)";
+            var reply = await _ai.ChatAsync(_aiHistory,
+                message => Dispatcher.Invoke(() => AiStatus.Text = message));
+            _aiHistory.Add(new AiChatTurn("assistant", reply));
+            AppendAiMessage(new AiChatMessage(false, reply));
+            AiStatus.Text = _ai.StatusText;
         }
         catch (Exception ex)
         {
-            UpdateStatus("Режим чтения: " + ex.Message);
+            AiStatus.Text = "ИИ: " + ex.Message;
+        }
+        finally
+        {
+            _aiBusy = false;
+            AiSendButton.IsEnabled = true;
+            AiInput.IsEnabled = true;
+            AiModelCombo.IsEnabled = true;
+            AiModelsRefreshButton.IsEnabled = true;
+            AiInput.Focus();
         }
     }
 
-    private async Task OpenReadingItemAsync(long id)
+    private void AiClear_Click(object sender, RoutedEventArgs e)
     {
-        var saved = _store.ReadingItem(id);
-        if (saved is null)
-        {
-            UpdateStatus("Сохранённая статья не найдена");
-            return;
-        }
-        if (!Workspace.IsSafeRemoteNavigationUrl(saved.Url))
-        {
-            UpdateStatus("У сохранённой статьи недопустимый адрес");
-            return;
-        }
-
-        await _ws.OpenReaderAsync(saved.Title, saved.Html, saved.Url);
-        UpdateStatus("Статья открыта из чтения");
+        _aiMessages.Clear();
+        _aiHistory.Clear();
+        AiStatus.Text = _ai.IsReady ? _ai.StatusText : "Диалог очищен";
+        if (_panel == PanelKind.Ai)
+            AppendAiMessage(new AiChatMessage(false, "Диалог очищен. Спрашивай."));
     }
 
-    private async Task SaveCurrentToReadingAsync()
+    private void AppendAiMessage(AiChatMessage message)
     {
-        var tab = _ws.Active;
-        if (tab?.Core is null)
-        {
-            UpdateStatus("Нет активной страницы");
-            return;
-        }
-        if (tab.Url.StartsWith(Workspace.ReaderUrl, StringComparison.OrdinalIgnoreCase))
-        {
-            UpdateStatus("Откройте исходную статью, чтобы сохранить её в чтение");
-            return;
-        }
-
-        try
-        {
-            UpdateStatus("Сохраняю статью в чтение…");
-            var result = await ReaderService.ExtractAsync(tab.Core);
-            if (!result.Ok)
-            {
-                UpdateStatus("Не удалось сохранить в чтение: " + result.Reason);
-                return;
-            }
-            if (!Workspace.IsSafeRemoteNavigationUrl(result.Source))
-            {
-                UpdateStatus("Не удалось сохранить: недопустимый адрес статьи");
-                return;
-            }
-
-            _store.SaveReadingItem(result.Source, result.Title, result.Html, MakeExcerpt(result.Html));
-            UpdateStatus("Статья сохранена в чтение");
-            if (_panel == PanelKind.Reading) FillPanel(PanelKind.Reading);
-        }
-        catch (Exception ex)
-        {
-            UpdateStatus("Не удалось сохранить в чтение: " + ex.Message);
-        }
-    }
-
-    private static string MakeExcerpt(string html)
-    {
-        if (string.IsNullOrWhiteSpace(html)) return "";
-        var text = Regex.Replace(html, "<[^>]+>", " ", RegexOptions.Singleline);
-        text = System.Net.WebUtility.HtmlDecode(text);
-        text = Regex.Replace(text, @"\s+", " ").Trim();
-        return text.Length > 220 ? text[..220] + "…" : text;
+        _aiMessages.Add(message);
+        Dispatcher.BeginInvoke(() => AiScroll.ScrollToEnd(), DispatcherPriority.Background);
     }
 
     private void ToggleSplit()
@@ -922,6 +824,14 @@ public partial class MainWindow : Window
         var sleep = new MenuItem { Header = "Усыпить", Icon = "\uE823", IsEnabled = !tab.IsPinned };
         sleep.Click += (_, _) => { _ws.Sleep(tab); UpdateChrome(); };
         menu.Items.Add(sleep);
+
+        var mute = new MenuItem
+        {
+            Header = tab.IsMuted ? "Включить звук вкладки" : "Выключить звук вкладки",
+            Icon = tab.IsMuted ? "\uE767" : "\uE74F",
+        };
+        mute.Click += (_, _) => ToggleTabMuted(tab);
+        menu.Items.Add(mute);
 
         var split = new MenuItem { Header = "Разделить с этой вкладкой", Icon = "\uE89F" };
         split.Click += (_, _) => ToggleSplit();
@@ -1080,285 +990,6 @@ public partial class MainWindow : Window
         FindStatus.Text = await _ws.FindAsync(FindBox.Text, true) ? "найдено" : "нет совпадений";
 
     private void FindClose_Click(object sender, RoutedEventArgs e) => HideFind();
-
-    // ================= панели =================
-
-    private void Downloads_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.Downloads);
-
-    private void SideClose_Click(object sender, RoutedEventArgs e) => HidePanel();
-
-    private void SideBookmarks_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.Bookmarks);
-
-    private void SideHistory_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.History);
-
-    private void SideDownloads_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.Downloads);
-
-    private void SideNotes_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.Notes);
-
-    private void SideTabs_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.Tabs);
-
-    private void SideReading_Click(object sender, RoutedEventArgs e) => ShowPanel(PanelKind.Reading);
-
-    private void SideAddNote_Click(object sender, RoutedEventArgs e)
-    {
-        var tab = _ws.Active;
-        var url = tab?.Url?.StartsWith("http", StringComparison.OrdinalIgnoreCase) == true ? tab.Url : "";
-        var pageTitle = tab?.Title ?? "";
-        var dialog = new NoteEditWindow(url, pageTitle) { Owner = this };
-        if (dialog.ShowDialog() != true) return;
-
-        var title = string.IsNullOrWhiteSpace(dialog.NoteTitle)
-            ? (string.IsNullOrWhiteSpace(pageTitle) ? url : pageTitle)
-            : dialog.NoteTitle;
-        _store.AddNote(url, title, dialog.NoteBody);
-        UpdateStatus("Заметка сохранена");
-        ShowPanel(PanelKind.Notes);
-    }
-
-    private void ShowPanel(PanelKind kind)
-    {
-        var switching = _panel != kind;
-        _panel = kind;
-        SidePanel.Visibility = Visibility.Visible;
-        SideTitle.Text = kind switch
-        {
-            PanelKind.Bookmarks => "Закладки",
-            PanelKind.History => "История",
-            PanelKind.Downloads => "Загрузки",
-            PanelKind.Notes => "Заметки",
-            PanelKind.Reading => "Чтение",
-            PanelKind.Tabs => "Вкладки и стаи",
-            PanelKind.Blocked => "Заблокировано на странице",
-            _ => "Панель",
-        };
-        if (switching && SideSearchBox.Text.Length > 0)
-        {
-            _suppressSideSearch = true;
-            SideSearchBox.Text = "";
-            _suppressSideSearch = false;
-        }
-        SideSearchHint.Visibility = SideSearchBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        SideActionsRow.Visibility = kind is PanelKind.History or PanelKind.Downloads or PanelKind.Bookmarks
-            or PanelKind.Tabs or PanelKind.Reading
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-        SideActionButton.Content = kind switch
-        {
-            PanelKind.History => "Очистить историю",
-            PanelKind.Downloads => "Очистить список",
-            PanelKind.Bookmarks => "Импорт из HTML…",
-            PanelKind.Tabs => "Усыпить фоновые",
-            PanelKind.Reading => "Очистить чтение",
-            _ => "",
-        };
-        FillPanel(kind);
-    }
-
-    private void SideActionButton_Click(object sender, RoutedEventArgs e)
-    {
-        switch (_panel)
-        {
-            case PanelKind.Bookmarks:
-                ImportBookmarks();
-                break;
-            case PanelKind.History:
-                if (MessageBox.Show("Удалить всю историю?", "Сойка", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
-                    return;
-                _store.ClearHistory();
-                FillPanel(PanelKind.History);
-                UpdateStatus("История очищена");
-                break;
-            case PanelKind.Downloads:
-                if (MessageBox.Show(
-                        "Очистить список загрузок? Скачанные файлы на диске останутся.",
-                        "Сойка", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
-                    return;
-                _store.ClearDownloads();
-                FillPanel(PanelKind.Downloads);
-                UpdateStatus("Список загрузок очищен");
-                break;
-            case PanelKind.Tabs:
-                SleepBackgroundTabs();
-                break;
-            case PanelKind.Reading:
-                if (MessageBox.Show("Очистить библиотеку чтения? Сохранённые статьи будут удалены.",
-                        "Сойка", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
-                    return;
-                _store.ClearReadingItems();
-                FillPanel(PanelKind.Reading);
-                UpdateStatus("Библиотека чтения очищена");
-                break;
-        }
-    }
-
-    private void SleepBackgroundTabs()
-    {
-        var slept = 0;
-        foreach (var tab in _ws.Tabs.ToList())
-        {
-            if (tab.IsSleeping || tab.IsPinned || tab.IsActive) continue;
-            _ws.Sleep(tab);
-            if (tab.IsSleeping) slept++;
-        }
-
-        UpdateChrome();
-        if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
-        UpdateStatus(slept > 0
-            ? $"Усыплено фоновых вкладок: {slept}"
-            : "Нечего усыплять: фоновые вкладки уже спят или закреплены");
-    }
-
-    private void SideSearchBox_TextChanged(object sender, TextChangedEventArgs e)
-    {
-        if (SideSearchHint is not null)
-            SideSearchHint.Visibility = string.IsNullOrEmpty(SideSearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
-        if (_suppressSideSearch || _panel == PanelKind.None) return;
-        FillPanel(_panel);
-    }
-
-    private void HidePanel()
-    {
-        _panel = PanelKind.None;
-        SidePanel.Visibility = Visibility.Collapsed;
-        _panelItems.Clear();
-    }
-
-    private void FillPanel(PanelKind kind)
-    {
-        _panelItems.Clear();
-
-        switch (kind)
-        {
-            case PanelKind.Bookmarks:
-                foreach (var bookmark in _store.Bookmarks())
-                    _panelItems.Add(new PanelItem(
-                        string.IsNullOrWhiteSpace(bookmark.Title) ? bookmark.Url : bookmark.Title,
-                        ShortUrl(bookmark.Url), bookmark.Url, "\uE734", bookmark.Id));
-                break;
-
-            case PanelKind.History:
-                foreach (var entry in _store.History("", 200))
-                    _panelItems.Add(new PanelItem(
-                        string.IsNullOrWhiteSpace(entry.Title) ? entry.Url : entry.Title,
-                        Store.FormatTime(entry.VisitedAt) + " · " + ShortUrl(entry.Url),
-                        entry.Url, "\uE81C"));
-                break;
-
-            case PanelKind.Notes:
-                foreach (var note in _store.Notes())
-                {
-                    var excerpt = note.Body.Replace("\r", " ").Replace("\n", " ").Trim();
-                    if (excerpt.Length > 64) excerpt = excerpt[..64] + "…";
-                    var subtitle = string.IsNullOrWhiteSpace(note.Url)
-                        ? excerpt
-                        : (excerpt.Length > 0 ? excerpt + " · " : "") + ShortUrl(note.Url);
-                    _panelItems.Add(new PanelItem(
-                        string.IsNullOrWhiteSpace(note.Title) ? "Без названия" : note.Title,
-                        subtitle, note.Url, "\uE8A5", note.Id, "note"));
-                }
-                break;
-
-            case PanelKind.Reading:
-                foreach (var saved in _store.ReadingItems())
-                {
-                    var readingTitle = string.IsNullOrWhiteSpace(saved.Title) ? ShortUrl(saved.Url) : saved.Title;
-                    var readingExcerpt = saved.Excerpt.Length > 70 ? saved.Excerpt[..70] + "…" : saved.Excerpt;
-                    var readingSubtitle = Store.FormatTime(saved.CreatedAt)
-                                          + (readingExcerpt.Length > 0 ? " · " + readingExcerpt : "");
-                    _panelItems.Add(new PanelItem(readingTitle, readingSubtitle, saved.Url, "\uE7BC", saved.Id, "reading"));
-                }
-                break;
-
-            case PanelKind.Tabs:
-                var groups = _ws.Tabs
-                    .Where(t => t.HasGroup)
-                    .GroupBy(t => t.GroupColor, StringComparer.OrdinalIgnoreCase)
-                    .OrderBy(g => Array.FindIndex(TabModel.GroupColorPalette,
-                        c => string.Equals(c, g.Key, StringComparison.OrdinalIgnoreCase)))
-                    .ToList();
-                foreach (var group in groups)
-                {
-                    var groupTabs = group.ToList();
-                    _panelItems.Add(new PanelItem(
-                        $"Стая «{GroupName(group.Key)}» · {groupTabs.Count} {TabWord(groupTabs.Count)}",
-                        "Двойной клик — к первой вкладке; правой — усыпить, снять или закрыть",
-                        "", "\uE735", 0, "group:" + group.Key));
-                }
-
-                foreach (var tab in _ws.Tabs)
-                {
-                    var parts = new List<string>();
-                    if (tab.IsActive) parts.Add("активная");
-                    if (tab.IsPinned) parts.Add("закреплена");
-                    if (tab.IsSleeping) parts.Add("спит");
-                    if (tab.HasGroup) parts.Add("стая: " + GroupName(tab.GroupColor));
-                    var tabUrlPart = ShortUrl(tab.Url);
-                    if (!string.IsNullOrWhiteSpace(tabUrlPart)) parts.Add(tabUrlPart);
-                    _panelItems.Add(new PanelItem(
-                        string.IsNullOrWhiteSpace(tab.Title) ? ShortUrl(tab.Url) : tab.Title,
-                        string.Join(" · ", parts), tab.Url, "\uE7C4", 0, "tab:" + tab.Id));
-                }
-                break;
-
-            case PanelKind.Blocked:
-                var activeTab = _ws.Active;
-                if (activeTab is not null)
-                {
-                    foreach (var entry in activeTab.BlockedLog)
-                    {
-                        var rule = entry.Rule ?? "";
-                        if (rule.Length > 80) rule = rule[..80] + "…";
-                        _panelItems.Add(new PanelItem(
-                            ShortUrl(entry.Url),
-                            rule.Length > 0 ? entry.Kind + " · " + rule : entry.Kind,
-                            entry.Url, "\uE8D8"));
-                    }
-                }
-                break;
-
-            case PanelKind.Downloads:
-                foreach (var download in _store.Downloads())
-                {
-                    var size = download.Total > 0
-                        ? $"{HumanSize(download.Received)} из {HumanSize(download.Total)}"
-                        : HumanSize(download.Received);
-                    _panelItems.Add(new PanelItem(
-                        Path.GetFileName(download.Path) is { Length: > 0 } name ? name : download.Url,
-                        $"{size} · {TranslateState(download.State)}", download.Path, "\uE896", download.Id, download.State));
-                }
-                break;
-        }
-
-        var query = (SideSearchBox?.Text ?? "").Trim();
-        if (query.Length > 0)
-        {
-            for (var i = _panelItems.Count - 1; i >= 0; i--)
-            {
-                var item = _panelItems[i];
-                var matches = item.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
-                              || item.Subtitle.Contains(query, StringComparison.OrdinalIgnoreCase)
-                              || item.Url.Contains(query, StringComparison.OrdinalIgnoreCase);
-                if (!matches) _panelItems.RemoveAt(i);
-            }
-        }
-
-        var visibleCount = _panelItems.Count;
-        if (_panelItems.Count == 0)
-        {
-            _panelItems.Add(new PanelItem("Пусто", "Пока ничего нет", "", "\uE946"));
-        }
-
-        if (SideCountText is not null)
-        {
-            var count = _panel == PanelKind.Tabs
-                ? _panelItems.Count(i => i.State.StartsWith("tab:", StringComparison.Ordinal))
-                : visibleCount;
-            var word = _panel == PanelKind.Tabs ? TabWord(count)
-                : _panel == PanelKind.Reading ? ArticleWord(count)
-                : RecordWord(count);
-            SideCountText.Text = count == 0 ? "Пусто" : $"{count} {word}";
-        }
-    }
 
     private static string ArticleWord(int count)
     {
@@ -1560,6 +1191,10 @@ public partial class MainWindow : Window
                     if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
                 };
                 tabMenu.Items.Add(sleepItem);
+                tabMenu.Items.Add(SimpleItem(
+                    tab.IsMuted ? "Включить звук вкладки" : "Выключить звук вкладки",
+                    tab.IsMuted ? "\uE767" : "\uE74F",
+                    () => ToggleTabMuted(tab)));
 
                 if (!string.IsNullOrWhiteSpace(tab.Url))
                 {
@@ -1805,28 +1440,6 @@ public partial class MainWindow : Window
         }
     }
 
-    private static string HumanSize(long bytes)
-    {
-        if (bytes <= 0) return "0 КБ";
-        string[] units = { "Б", "КБ", "МБ", "ГБ" };
-        var value = (double)bytes;
-        var index = 0;
-        while (value >= 1024 && index < units.Length - 1)
-        {
-            value /= 1024;
-            index++;
-        }
-        return $"{value:0.#} {units[index]}";
-    }
-
-    private static string TranslateState(string state) => state switch
-    {
-        "InProgress" => "качается",
-        "Completed" => "готово",
-        "Interrupted" => "прервано",
-        _ => state,
-    };
-
     // ================= меню =================
 
     private void Menu_Click(object sender, RoutedEventArgs e)
@@ -1841,6 +1454,7 @@ public partial class MainWindow : Window
         menu.Items.Add(Item("Загрузки", "\uE896", () => ShowPanel(PanelKind.Downloads)));
         menu.Items.Add(Item("Заметки", "\uE8A5", () => ShowPanel(PanelKind.Notes)));
         menu.Items.Add(Item("Библиотека чтения", "\uE7BC", () => ShowPanel(PanelKind.Reading)));
+        menu.Items.Add(Item("Локальный ИИ", "\uE99A", () => ShowPanel(PanelKind.Ai)));
         menu.Items.Add(Item("Вкладки и стаи", "\uE7C4", () => ShowPanel(PanelKind.Tabs)));
         menu.Items.Add(Item("Добавить заметку…", "\uE70B", () => SideAddNote_Click(this, new RoutedEventArgs())));
         menu.Items.Add(Item("Сохранить окно как пространство…", "\uE8B7", () => _ = SaveWorkspaceAsync()));
@@ -1933,15 +1547,8 @@ public partial class MainWindow : Window
             _native = NativeFilterEngine.TryCreate(filtersDir, Path.Combine(App.Root, "filters.cache"), out var nativeStatus);
             _ws.Native = _native;
 
-            if (_native is null)
-            {
-                _blocker.Clear();
-                _blocker.LoadFromDirectory(Path.Combine(AppContext.BaseDirectory, "assets", "filters"));
-                _blocker.LoadFromDirectory(filtersDir);
-            }
-
             watch.Stop();
-            App.Log($"filters reloaded: engine={(nativeStatus.Length > 0 ? nativeStatus : "managed")} {watch.ElapsedMilliseconds}мс");
+            App.Log($"filters reloaded: engine={(_native is { Loaded: true } ? "adblock-rust" : "unavailable")} {watch.ElapsedMilliseconds}мс {nativeStatus}");
             if (error is null)
                 _store.Set("filters.updated_at", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
 
@@ -2034,8 +1641,8 @@ public partial class MainWindow : Window
         MessageBox.Show(
             $"Сойка {App.Version} — личный браузер.\n\n" +
             $"Движок страниц: WebView2 {App.WebEnvironment?.BrowserVersionString}\n" +
-            $"Движок фильтров: {(_native is { Loaded: true } ? "adblock-rust" : "C#")}\n" +
-            $"Правил блокировки: {_blocker.BlockRuleCount}, косметических: {_blocker.CosmeticCount}\n" +
+            $"Движок фильтров: {(_native is { Loaded: true } ? "adblock-rust" : "недоступен (нужна сборка Rust)")}\n" +
+            $"{(_native is { Loaded: true } ? $"Файлов списков: {_native.ListFiles}" : "Правила блокировки не загружены")}\n" +
             $"История: {_store.History("", 1).Count} записей в базе\n\n" +
             "Ctrl+K — палитра команд, Ctrl+T — новая вкладка,\nCtrl+Shift+A — поиск по вкладкам,\nCtrl+Alt+S — показать Сойку из любого окна (глобально, отключается в настройках).",
             "О Сойке");
@@ -2191,76 +1798,6 @@ public partial class MainWindow : Window
     }
 
     // ================= палитра команд =================
-
-    private void BuildCommands()
-    {
-        _commands.Add(new CommandEntry("new-tab", "Новая вкладка", "Ctrl+T", "\uE710", () => _ = _ws.NewTabAsync()));
-        _commands.Add(new CommandEntry("tab-search", "Поиск по вкладкам", "Ctrl+Shift+A", "\uE721", () => ShowPalette("", tabsOnly: true)));
-        _commands.Add(new CommandEntry("close-tab", "Закрыть вкладку", "Ctrl+W", "\uE711", () =>
-        {
-            if (_ws.Active is not null) CloseTab(_ws.Active);
-        }));
-        _commands.Add(new CommandEntry("reopen-tab", "Вернуть закрытую вкладку", "Ctrl+Shift+T", "\uE7A7", ReopenTab));
-        _commands.Add(new CommandEntry("bookmark", "В закладки", "Ctrl+D", "\uE734", ToggleBookmark));
-        _commands.Add(new CommandEntry("reader", "Режим чтения", "Ctrl+Shift+R", "\uE7BC", OpenReader));
-        _commands.Add(new CommandEntry("save-reading", "Сохранить статью в чтение", "", "\uE74E", () => _ = SaveCurrentToReadingAsync()));
-        _commands.Add(new CommandEntry("split", "Разделить экран", "Ctrl+Shift+E", "\uE89F", ToggleSplit));
-        _commands.Add(new CommandEntry("find", "Найти на странице", "Ctrl+F", "\uE721", ShowFind));
-        _commands.Add(new CommandEntry("screenshot", "Скриншот страницы", "Ctrl+Shift+S", "\uE722", () => _ = TakeScreenshotAsync()));
-        _commands.Add(new CommandEntry("print", "Печать", "Ctrl+P", "\uE749", _ws.Print));
-        _commands.Add(new CommandEntry("export-pdf", "Сохранить страницу в PDF", "", "\uE74E", () => _ = ExportPdfAsync()));
-        _commands.Add(new CommandEntry("history", "История", "Ctrl+H", "\uE81C", () => ShowPanel(PanelKind.History)));
-        _commands.Add(new CommandEntry("bookmarks", "Закладки", "", "\uE734", () => ShowPanel(PanelKind.Bookmarks)));
-        _commands.Add(new CommandEntry("downloads", "Загрузки", "Ctrl+J", "\uE896", () => ShowPanel(PanelKind.Downloads)));
-        _commands.Add(new CommandEntry("notes", "Заметки", "", "\uE8A5", () => ShowPanel(PanelKind.Notes)));
-        _commands.Add(new CommandEntry("reading", "Библиотека чтения", "", "\uE7BC", () => ShowPanel(PanelKind.Reading)));
-        _commands.Add(new CommandEntry("tabs-panel", "Вкладки и стаи", "", "\uE7C4", () => ShowPanel(PanelKind.Tabs)));
-        _commands.Add(new CommandEntry("sleep-background", "Усыпить фоновые вкладки", "", "\uE823", SleepBackgroundTabs));
-        _commands.Add(new CommandEntry("add-note", "Добавить заметку о странице", "", "\uE70B", () => SideAddNote_Click(this, new RoutedEventArgs())));
-        _commands.Add(new CommandEntry("save-workspace", "Сохранить окно как пространство", "", "\uE8B7", () => _ = SaveWorkspaceAsync()));
-        _commands.Add(new CommandEntry("zoom-reset", "Масштаб 100%", "Ctrl+0", "\uE71E", () => _ = _ws.SetZoomAsync(1.0)));
-        _commands.Add(new CommandEntry("fullscreen", "Полный экран", "F11", "\uE740", () => SetFullscreen(!_isFullscreen)));
-        _commands.Add(new CommandEntry("devtools", "Инструменты разработчика", "F12", "\uE943", _ws.OpenDevTools));
-        _commands.Add(new CommandEntry("clear-history", "Очистить историю", "", "\uE74D", () =>
-        {
-            if (MessageBox.Show("Удалить всю историю?", "Сойка", MessageBoxButton.OKCancel) == MessageBoxResult.OK)
-            {
-                _store.ClearHistory();
-                if (_panel == PanelKind.History) FillPanel(PanelKind.History);
-            }
-        }));
-        _commands.Add(new CommandEntry("clear-downloads", "Очистить список загрузок", "", "\uE74D", () =>
-        {
-            if (MessageBox.Show("Очистить список загрузок? Файлы на диске останутся.", "Сойка", MessageBoxButton.OKCancel) == MessageBoxResult.OK)
-            {
-                _store.ClearDownloads();
-                if (_panel == PanelKind.Downloads) FillPanel(PanelKind.Downloads);
-                UpdateStatus("Список загрузок очищен");
-            }
-        }));
-        _commands.Add(new CommandEntry("settings", "Настройки", "", "\uE713", OpenSettings));
-        _commands.Add(new CommandEntry("import-bookmarks", "Импорт закладок из HTML", "", "\uE8B5", ImportBookmarks));
-        _commands.Add(new CommandEntry("filters-update", "Обновить фильтры рекламы", "", "\uE895", () => _ = UpdateFiltersAsync()));
-        _commands.Add(new CommandEntry("about", "О Сойке", "", "\uE946", ShowAbout));
-    }
-
-    private void ShowPalette(string filter = "", bool tabsOnly = false)
-    {
-        _paletteTabsOnly = tabsOnly;
-        PalettePlaceholder.Text = tabsOnly ? "Поиск по вкладкам: название или адрес" : "Команда или действие";
-        PalettePopup.IsOpen = true;
-        PaletteBox.Text = filter;
-        RebuildPalette(filter, tabsOnly);
-        PalettePlaceholder.Visibility = string.IsNullOrEmpty(PaletteBox.Text) ? Visibility.Visible : Visibility.Collapsed;
-        PaletteBox.Focus();
-        PaletteBox.SelectAll();
-    }
-
-    private void PaletteBox_TextChanged(object sender, TextChangedEventArgs e)
-    {
-        PalettePlaceholder.Visibility = string.IsNullOrEmpty(PaletteBox.Text) ? Visibility.Visible : Visibility.Collapsed;
-        RebuildPalette(PaletteBox.Text, _paletteTabsOnly);
-    }
 
     private async Task SaveWorkspaceAsync()
     {
@@ -2455,71 +1992,6 @@ public partial class MainWindow : Window
         if (_paletteItems.Count > 0) PaletteList.SelectedIndex = 0;
     }
 
-    private void PaletteBox_KeyDown(object sender, KeyEventArgs e)
-    {
-        switch (e.Key)
-        {
-            case Key.Escape:
-                PalettePopup.IsOpen = false;
-                break;
-            case Key.Enter:
-                RunPaletteItem(PaletteList.SelectedItem as Suggestion);
-                break;
-            case Key.Down:
-                if (PaletteList.Items.Count > 0)
-                {
-                    PaletteList.SelectedIndex = Math.Min(PaletteList.SelectedIndex + 1, PaletteList.Items.Count - 1);
-                    PaletteList.ScrollIntoView(PaletteList.SelectedItem);
-                }
-                e.Handled = true;
-                break;
-            case Key.Up:
-                if (PaletteList.Items.Count > 0)
-                {
-                    PaletteList.SelectedIndex = Math.Max(PaletteList.SelectedIndex - 1, 0);
-                    PaletteList.ScrollIntoView(PaletteList.SelectedItem);
-                }
-                e.Handled = true;
-                break;
-        }
-    }
-
-    private void PaletteList_Click(object sender, MouseButtonEventArgs e) =>
-        RunPaletteItem(PaletteList.SelectedItem as Suggestion);
-
-    private void RunPaletteItem(Suggestion? item)
-    {
-        if (item is null) return;
-        PalettePopup.IsOpen = false;
-
-        if (item.Url.StartsWith("workspace:", StringComparison.Ordinal)
-            && long.TryParse(item.Url["workspace:".Length..], out var workspaceId))
-        {
-            _ = OpenWorkspaceAsync(workspaceId);
-            return;
-        }
-
-        if (item.Url.StartsWith("tab:", StringComparison.Ordinal))
-        {
-            var tab = _ws.Tabs.FirstOrDefault(t => t.Id == item.Url[4..]);
-            if (tab is not null) _ws.Activate(tab);
-            return;
-        }
-
-        var command = _commands.FirstOrDefault(c => c.Id == item.Url);
-        if (command is not null)
-        {
-            command.Run();
-            return;
-        }
-
-        if (Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https")
-        {
-            _ws.Navigate(item.Url);
-            _ws.Active?.View.Focus();
-        }
-    }
-
     // ================= горячие клавиши =================
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
@@ -2543,6 +2015,7 @@ public partial class MainWindow : Window
         if (ctrl && shift && key == Key.T) return "reopen-tab";
         if (ctrl && key == Key.W) return "close-tab";
         if (ctrl && key == Key.L) return "focus-address";
+        if (ctrl && !shift && key == Key.M) return "toggle-mute";
         if (alt && key == Key.D) return "focus-address";
         if (ctrl && key == Key.Tab) return shift ? "prev-tab" : "next-tab";
         if (ctrl && key >= Key.D1 && key <= Key.D9) return "tab-" + (key - Key.D0);
@@ -2552,6 +2025,7 @@ public partial class MainWindow : Window
         if (ctrl && shift && key == Key.S) return "screenshot";
         if (ctrl && shift && key == Key.R) return "reader";
         if (ctrl && shift && key == Key.E) return "split";
+        if (ctrl && shift && key == Key.I) return "ai-panel";
         if (ctrl && key == Key.K) return "palette";
         if (ctrl && shift && key == Key.R) return "reader";
         if (ctrl && shift && key == Key.E) return "split";
@@ -2579,6 +2053,12 @@ public partial class MainWindow : Window
             case "new-tab":
                 _ = _ws.NewTabAsync();
                 FocusAddress();
+                break;
+            case "ai-panel":
+                ShowPanel(PanelKind.Ai);
+                break;
+            case "toggle-mute":
+                if (_ws.Active is { } activeTab) ToggleTabMuted(activeTab);
                 break;
             case "close-tab":
                 if (_ws.Active is not null) CloseTab(_ws.Active);
@@ -2868,6 +2348,10 @@ public partial class MainWindow : Window
             case nameof(TabModel.BlockedCount):
                 UpdateChips();
                 break;
+            case nameof(TabModel.IsAudible):
+            case nameof(TabModel.IsMuted):
+                UpdateChrome();
+                break;
         }
     }
 
@@ -3147,7 +2631,10 @@ public partial class MainWindow : Window
         }
         UpdateSecurityIndicator(_ws.Tabs.Count == 0 ? null : _ws.Active);
         var sleeping = _ws.Tabs.Count(t => t.IsSleeping);
-        TabsFooter.Text = $"{_ws.Tabs.Count} вкл." + (sleeping > 0 ? $" · спят: {sleeping}" : "");
+        var muted = _ws.Tabs.Count(t => t.IsMuted);
+        TabsFooter.Text = $"{_ws.Tabs.Count} вкл."
+            + (sleeping > 0 ? $" · спят: {sleeping}" : "")
+            + (muted > 0 ? $" · без звука: {muted}" : "");
         UpdateNav();
         UpdateChips();
     }
@@ -3199,6 +2686,45 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (command == "debug-tray-exit")
+        {
+            Dispatcher.Invoke(() =>
+            {
+                Hide();
+                ExitFromTray();
+            });
+            return;
+        }
+
+        if (command.StartsWith("debug-ai-model:", StringComparison.Ordinal))
+        {
+            var wanted = command["debug-ai-model:".Length..];
+            Dispatcher.Invoke(() =>
+            {
+                var model = _ai.Models.FirstOrDefault(m => m.Name.Contains(wanted, StringComparison.OrdinalIgnoreCase))
+                            ?? _ai.Models.FirstOrDefault(m => m.Path.Contains(wanted, StringComparison.OrdinalIgnoreCase));
+                if (model is null) return;
+                if (_ai.SelectModel(model))
+                {
+                    _store.Set("ai.model", model.Path);
+                    AiStatus.Text = $"Выбрана модель {model.Name} · загружаю на Vulkan0…";
+                    _ = EnsureAiReadyAsync();
+                }
+            });
+            return;
+        }
+
+        if (command.StartsWith("debug-ai:", StringComparison.Ordinal))
+        {
+            var prompt = command["debug-ai:".Length..];
+            Dispatcher.Invoke(() =>
+            {
+                ShowPanel(PanelKind.Ai);
+                _ = SendAiPromptAsync(prompt);
+            });
+            return;
+        }
+
         if (command.StartsWith("debug-palette:", StringComparison.Ordinal))
         {
             var query = command["debug-palette:".Length..];
@@ -3213,6 +2739,47 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (command == "debug-group-domains")
+        {
+            Dispatcher.Invoke(GroupTabsByDomain);
+            return;
+        }
+
+        if (command == "debug-toggle-mute")
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (_ws.Active is { } tab) ToggleTabMuted(tab);
+            });
+            return;
+        }
+
+        if (command.StartsWith("debug-sleep-minutes:", StringComparison.Ordinal))
+        {
+            var raw = command["debug-sleep-minutes:".Length..];
+            Dispatcher.Invoke(() =>
+            {
+                _store.Set("tabs.sleep_minutes", TabSleepPolicy.ParseMinutes(raw).ToString());
+                UpdateChrome();
+            });
+            return;
+        }
+
+        if (command == "debug-sleep-check")
+        {
+            Dispatcher.Invoke(() =>
+            {
+                var timeout = TabSleepPolicy.Timeout(_store.Get("tabs.sleep_minutes", "15"));
+                if (timeout is { } idle)
+                {
+                    var slept = _ws.SleepIdle(idle);
+                    App.Log("debug-sleep-check: slept=" + slept);
+                    UpdateChrome();
+                }
+            });
+            return;
+        }
+
         Dispatcher.Invoke(() => HandleCommand(command));
     }
 
@@ -3222,15 +2789,15 @@ public partial class MainWindow : Window
         url = _ws.Active?.Url,
         zoom = _ws.Active?.Zoom ?? 1.0,
         blocked = _ws.Active?.BlockedCount ?? 0,
-        reqChecked = _native?.Loaded == true ? _native.RequestsChecked : _blocker.RequestsChecked,
-        blockedByEngine = _native?.Loaded == true ? _native.RequestsBlocked : _blocker.RequestsBlocked,
-        avgMs = (_native?.Loaded == true
-            ? _native.RequestsChecked == 0 ? 0 : Math.Round((double)_native.MatchTicks / _native.RequestsChecked, 3)
-            : _blocker.RequestsChecked == 0 ? 0 : Math.Round((double)_blocker.MatchTicks / _blocker.RequestsChecked, 3)),
+        reqChecked = _native?.Loaded == true ? _native.RequestsChecked : 0,
+        blockedByEngine = _native?.Loaded == true ? _native.RequestsBlocked : 0,
+        avgMs = _native?.Loaded == true && _native.RequestsChecked > 0
+            ? Math.Round((double)_native.MatchTicks / _native.RequestsChecked, 3)
+            : 0,
         loadMs = _native?.Loaded == true ? _native.LoadMs : 0,
         cached = _native?.Loaded == true && _native.LoadedFromCache,
-        rules = _native?.Loaded == true ? _native.ListFiles : _blocker.BlockRuleCount,
-        engine = _native?.Loaded == true ? "rust" : "managed",
+        rules = _native?.Loaded == true ? _native.ListFiles : 0,
+        engine = _native?.Loaded == true ? "rust" : "none",
         mode = _blockerMode.ToString(),
         lastRule = _native?.LastRule,
         tabsPanelWidth = TabsColumn.Width.Value,
@@ -3245,6 +2812,12 @@ public partial class MainWindow : Window
         groups = _ws.Tabs.Where(t => t.HasGroup).Select(t => new { t.Title, t.Url, t.GroupColor }).ToArray(),
         notes = _store.Notes().Count,
         reading = _store.ReadingItems().Count,
+        aiReady = _ai.IsReady,
+        aiModel = _ai.ModelName,
+        aiModels = _ai.Models.Select(m => m.Name).ToArray(),
+        aiStatus = AiStatus.Text,
+        aiMessages = _aiMessages.Count,
+        aiLast = _aiMessages.LastOrDefault()?.Text ?? "",
         workspaces = _store.Workspaces().Count,
         downloads = _store.Downloads().Count,
         globalHotkey = _hotkeyRegistered,
@@ -3274,7 +2847,12 @@ public partial class MainWindow : Window
         panel = _panel.ToString(),
         palette = PalettePopup.IsOpen,
         find = FindBar.Visibility == Visibility.Visible,
-        tabs = _ws.Tabs.Select(t => new { t.Title, t.Url, t.IsActive, t.IsSleeping, t.IsPinned, t.BlockedCount }).ToArray(),
+        sleepMinutes = TabSleepPolicy.ParseMinutes(_store.Get("tabs.sleep_minutes", "15")),
+        tabs = _ws.Tabs.Select(t => new
+        {
+            t.Title, t.Url, t.IsActive, t.IsSleeping, t.IsPinned, t.BlockedCount,
+            audible = t.IsAudible, muted = t.IsMuted,
+        }).ToArray(),
     });
 
     public Task<string?> DebugScriptAsync(string code) =>
