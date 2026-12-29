@@ -2145,31 +2145,16 @@ public partial class MainWindow : Window
             case "blocker-off":
                 _store.Set("blocker.mode", "off");
                 ApplyBlockerMode();
-        if (_store.Get("tabs.collapsed", "0") == "1")
-        {
-            _manualTabsCollapse = true;
-            SetTabsCollapsed(true, manual: false);
-        }
                 _ws.ReloadActive();
                 break;
             case "blocker-domains":
                 _store.Set("blocker.mode", "domains");
                 ApplyBlockerMode();
-        if (_store.Get("tabs.collapsed", "0") == "1")
-        {
-            _manualTabsCollapse = true;
-            SetTabsCollapsed(true, manual: false);
-        }
                 _ws.ReloadActive();
                 break;
             case "blocker-full":
                 _store.Set("blocker.mode", "full");
                 ApplyBlockerMode();
-        if (_store.Get("tabs.collapsed", "0") == "1")
-        {
-            _manualTabsCollapse = true;
-            SetTabsCollapsed(true, manual: false);
-        }
                 _ws.ReloadActive();
                 break;
             case "allow-host":
@@ -2177,11 +2162,6 @@ public partial class MainWindow : Window
                 {
                     _store.SetAllowedHost(allowHost, true);
                     ApplyBlockerMode();
-        if (_store.Get("tabs.collapsed", "0") == "1")
-        {
-            _manualTabsCollapse = true;
-            SetTabsCollapsed(true, manual: false);
-        }
                     _ws.ReloadActive();
                 }
                 break;
@@ -2190,11 +2170,6 @@ public partial class MainWindow : Window
                 {
                     _store.SetAllowedHost(denyHost, false);
                     ApplyBlockerMode();
-        if (_store.Get("tabs.collapsed", "0") == "1")
-        {
-            _manualTabsCollapse = true;
-            SetTabsCollapsed(true, manual: false);
-        }
                     _ws.ReloadActive();
                 }
                 break;
@@ -2566,11 +2541,6 @@ public partial class MainWindow : Window
             {
                 _store.SetAllowedHost(host, !allowed);
                 ApplyBlockerMode();
-        if (_store.Get("tabs.collapsed", "0") == "1")
-        {
-            _manualTabsCollapse = true;
-            SetTabsCollapsed(true, manual: false);
-        }
                 _ws.ReloadActive();
             };
             menu.Items.Add(toggle);
@@ -2623,11 +2593,6 @@ public partial class MainWindow : Window
                     _ => "domains",
                 });
                 ApplyBlockerMode();
-        if (_store.Get("tabs.collapsed", "0") == "1")
-        {
-            _manualTabsCollapse = true;
-            SetTabsCollapsed(true, manual: false);
-        }
                 _ws.ReloadActive();
             };
             return item;

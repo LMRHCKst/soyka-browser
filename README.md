@@ -66,7 +66,7 @@ Rust-сборка обязательна для живого блокировщ�
 src/Soyka.App          WPF: окно (partial: MainWindow.AddressBar/Commands/Panels/Reading/Downloads), вкладки, настройки, чтение, split
 src/Soyka.Core         база SQLite, фильтры, омнибокс, подсказки, импорт, профили
 native/soyka-filters   Rust cdylib: обёртка над adblock-rust (C ABI)
-src/Soyka.Core.Tests   xUnit: фильтры, омнибокс, хранилище, FTS5-история, приватность, локальный ИИ, политика усыпления вкладок, умные стаи, портативный режим, ZIP-профиль, целостность загрузок (94 теста)
+src/Soyka.Core.Tests   xUnit: фильтры, омнибокс, хранилище, FTS5-история, приватность, локальный ИИ, политика усыпления вкладок, умные стаи, портативный режим, ZIP-профиль, целостность загрузок, правки ревью (96 тестов)
 tools                  capture.ps1, smoke.ps1, ui.ps1, make-ico.ps1
 legacy                 старая PyQt5-версия, в текущую сборку не входит
 docs/experiments       старые замеры Electron/Chromium, к текущей сборке не относятся

@@ -149,6 +149,7 @@ public partial class MainWindow
         foreach (var tab in _ws.Tabs.ToList())
         {
             if (tab.IsSleeping || tab.IsPinned || tab.IsActive) continue;
+            if (tab.IsAudible && !tab.IsMuted) continue;
             _ws.Sleep(tab);
             if (tab.IsSleeping) slept++;
         }
@@ -157,7 +158,7 @@ public partial class MainWindow
         if (_panel == PanelKind.Tabs) FillPanel(PanelKind.Tabs);
         UpdateStatus(slept > 0
             ? $"Усыплено фоновых вкладок: {slept}"
-            : "Нечего усыплять: фоновые вкладки уже спят или закреплены");
+            : "Нечего усыплять: фоновые вкладки уже спят, закреплены или играют звук");
     }
 
     private void GroupTabsByDomain()

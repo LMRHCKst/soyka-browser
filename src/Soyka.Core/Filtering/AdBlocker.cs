@@ -26,10 +26,12 @@ public enum RequestKind
 }
 
 /// <summary>
-/// Свой движок фильтрации в синтаксисе Adblock Plus / uBlock Origin.
-/// Понимает якоря ||domain^, маски, регулярки, исключения @@, опции
-/// ($third-party, $script, $domain=...), hosts-листы и косметические правила
-/// (##селектор, domain##селектор, domain#@#селектор).
+/// Managed-эталон для unit-тестов и сверки семантики (в приложении не используется:
+/// живой движок — NativeFilterEngine/adblock-rust). Понимает якоря ||domain^, маски,
+/// регулярки, исключения @@, опции ($third-party, $script, $domain=...), hosts-листы
+/// и косметические правила (##селектор, domain##селектор, domain#@#селектор, ~domain##...).
+/// Контракт потокобезопасности: счётчики и LastMatch не синхронизированы, вызывать из одного потока.
+/// PSL в managed-ветке не реализован (оставлено Rust-движку).
 /// </summary>
 public sealed class AdBlocker
 {

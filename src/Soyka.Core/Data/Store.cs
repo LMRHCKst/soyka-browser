@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -56,11 +57,15 @@ public sealed record BackupNote(string Url, string Title, string Body, long Crea
 public sealed class Store
 {
     private readonly string _path;
+    private readonly string _cacheRoot;
+    private static readonly ConcurrentDictionary<string, byte> PragmaInitialized = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, string> SettingsCache = new(StringComparer.OrdinalIgnoreCase);
     private bool _historyFtsReady;
 
     public Store(string path)
     {
         _path = path;
+        _cacheRoot = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         Initialize();
     }
@@ -71,9 +76,14 @@ public sealed class Store
     {
         var connection = new SqliteConnection($"Data Source={_path};Cache=Shared");
         connection.Open();
-        using var pragma = connection.CreateCommand();
-        pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
-        pragma.ExecuteNonQuery();
+        // journal_mode=WAL сохраняется в файле БД; повторно дёргать PRAGMA на каждый
+        // запрос не нужно — достаточно один раз на путь в пределах процесса.
+        if (PragmaInitialized.TryAdd(_cacheRoot, 0))
+        {
+            using var pragma = connection.CreateCommand();
+            pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
+            pragma.ExecuteNonQuery();
+        }
         return connection;
     }
 
@@ -339,13 +349,17 @@ public sealed class Store
             }
         }
 
+        var escaped = query.Trim()
+            .Replace("\\", "\\\\")
+            .Replace("%", "\\%")
+            .Replace("_", "\\_");
         using var like = db.CreateCommand();
         like.CommandText = """
             SELECT url, title, visited_at, visits FROM history
-            WHERE title LIKE $q OR url LIKE $q
+            WHERE title LIKE $q ESCAPE '\' OR url LIKE $q ESCAPE '\'
             ORDER BY visits DESC, visited_at DESC LIMIT $n
             """;
-        like.Parameters.AddWithValue("$q", "%" + query.Trim() + "%");
+        like.Parameters.AddWithValue("$q", "%" + escaped + "%");
         like.Parameters.AddWithValue("$n", limit);
         return ReadHistory(like);
     }
@@ -879,23 +893,32 @@ public sealed class Store
 
     // ---------- настройки ----------
 
+    private string SettingsCacheKey(string key) => _cacheRoot + "\0" + key;
+
     public string Get(string key, string fallback = "")
     {
+        var cacheKey = SettingsCacheKey(key);
+        if (SettingsCache.TryGetValue(cacheKey, out var cached)) return cached;
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT value FROM settings WHERE key = $k";
         cmd.Parameters.AddWithValue("$k", key);
-        return cmd.ExecuteScalar() as string ?? fallback;
+        var result = cmd.ExecuteScalar() as string;
+        if (result is null) return fallback;
+        SettingsCache[cacheKey] = result;
+        return result;
     }
 
     public void Set(string key, string value)
     {
+        var clean = value ?? "";
         using var db = Open();
         using var cmd = db.CreateCommand();
         cmd.CommandText = "INSERT INTO settings(key, value) VALUES($k, $v) ON CONFLICT(key) DO UPDATE SET value = excluded.value";
         cmd.Parameters.AddWithValue("$k", key);
-        cmd.Parameters.AddWithValue("$v", value ?? "");
+        cmd.Parameters.AddWithValue("$v", clean);
         cmd.ExecuteNonQuery();
+        SettingsCache[SettingsCacheKey(key)] = clean;
     }
 
     // ---------- зум по сайту ----------

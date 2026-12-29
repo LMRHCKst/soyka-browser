@@ -524,6 +524,7 @@ public sealed class Workspace
                         if (tracker.CompletedHandled) return;
                         tracker.CompletedHandled = true;
                         tracker.SpeedBps = 0;
+                        _downloadTrackers.Remove(id);
                     }
 
                     var total = (long)(operation.TotalBytesToReceive ?? 0);
