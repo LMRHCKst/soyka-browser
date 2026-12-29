@@ -1400,6 +1400,43 @@ public partial class MainWindow : Window
             };
             menu.Items.Add(folder);
 
+            var activeDownload = _ws.IsDownloadActive(download.Id);
+            if (activeDownload && download.State is "InProgress" or "active")
+            {
+                menu.Items.Add(SimpleItem("Пауза", "\uE769", () =>
+                {
+                    if (!_ws.PauseDownload(download.Id)) return;
+                    UpdateStatus("Загрузка на паузе");
+                    FillPanel(PanelKind.Downloads);
+                }));
+            }
+            if (activeDownload && download.State is "Paused" or "Interrupted")
+            {
+                menu.Items.Add(SimpleItem("Продолжить", "\uE768", () =>
+                {
+                    if (!_ws.ResumeDownload(download.Id)) return;
+                    UpdateStatus("Загрузка продолжена");
+                    FillPanel(PanelKind.Downloads);
+                }));
+            }
+            if (activeDownload)
+            {
+                menu.Items.Add(SimpleItem("Отменить загрузку", "\uE711", () =>
+                {
+                    if (!_ws.CancelDownload(download.Id)) return;
+                    UpdateStatus("Загрузка отменена, частичный файл удалён");
+                    FillPanel(PanelKind.Downloads);
+                }));
+            }
+            if (!string.IsNullOrWhiteSpace(download.Sha256))
+            {
+                menu.Items.Add(SimpleItem("Копировать SHA-256", "\uE8C8", () =>
+                {
+                    Clipboard.SetText(download.Sha256);
+                    UpdateStatus("SHA-256 скопирован");
+                }));
+            }
+
             menu.Items.Add(SimpleItem("Копировать ссылку", "\uE8C8", () =>
             {
                 if (string.IsNullOrWhiteSpace(download.Url)) return;

@@ -16,12 +16,21 @@ public partial class MainWindow
     {
         foreach (var download in _store.Downloads())
         {
-            var size = download.Total > 0
+            var parts = new List<string>();
+            parts.Add(download.Total > 0
                 ? $"{HumanSize(download.Received)} из {HumanSize(download.Total)}"
-                : HumanSize(download.Received);
+                : HumanSize(download.Received));
+            if (download.State is "InProgress" or "active" && _ws.IsDownloadActive(download.Id))
+            {
+                var speed = _ws.DownloadSpeedBps(download.Id);
+                if (speed > 0) parts.Add(HumanSize((long)speed) + "/с");
+            }
+            parts.Add(TranslateState(download.State));
+            if (!string.IsNullOrWhiteSpace(download.Sha256))
+                parts.Add("SHA-256 " + (download.Sha256.Length > 12 ? download.Sha256[..12] + "…" : download.Sha256));
             _panelItems.Add(new PanelItem(
                 Path.GetFileName(download.Path) is { Length: > 0 } name ? name : download.Url,
-                $"{size} · {TranslateState(download.State)}", download.Path, "\uE896", download.Id, download.State));
+                string.Join(" · ", parts), download.Path, "\uE896", download.Id, download.State));
         }
     }
 
@@ -42,8 +51,12 @@ public partial class MainWindow
     private static string TranslateState(string state) => state switch
     {
         "InProgress" => "качается",
+        "active" => "качается",
+        "Paused" => "пауза",
         "Completed" => "готово",
         "Interrupted" => "прервано",
+        "Cancelled" => "отменено",
+        "Incomplete" => "неполный файл",
         _ => state,
     };
 }

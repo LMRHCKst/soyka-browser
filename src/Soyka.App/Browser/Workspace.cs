@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -25,9 +25,22 @@ public sealed class Workspace
     public const string NewTabUrl = "https://soyka.local/newtab.html";
     private const string AssetsHost = "soyka.local";
 
+    private sealed class DownloadTracker
+    {
+        public DownloadTracker(CoreWebView2DownloadOperation operation) => Operation = operation;
+        public CoreWebView2DownloadOperation Operation { get; }
+        public long LastReceived;
+        public DateTime LastSampleAt = DateTime.UtcNow;
+        public double SpeedBps;
+        public bool Paused;
+        public bool CompletedHandled;
+    }
+
     private readonly Grid _host;
     private readonly Store _store;
     private readonly string _sessionPath;
+    private readonly Dictionary<long, DownloadTracker> _downloadTrackers = new();
+    private readonly object _downloadLock = new();
 
     public Workspace(Grid host, Store store, string sessionPath)
     {
@@ -476,13 +489,70 @@ public sealed class Workspace
 
             var id = _store.AddDownload(operation.Uri, path);
             e.Handled = false;
+            var tracker = new DownloadTracker(operation);
+            lock (_downloadLock) _downloadTrackers[id] = tracker;
 
-            operation.BytesReceivedChanged += (_, _) =>
-                _store.UpdateDownload(id, operation.BytesReceived, (long)(operation.TotalBytesToReceive ?? 0), operation.State.ToString());
+            void UpdateLiveState()
+            {
+                long received = operation.BytesReceived;
+                long total = (long)(operation.TotalBytesToReceive ?? 0);
+                var now = DateTime.UtcNow;
+                string state;
+                lock (_downloadLock)
+                {
+                    if (tracker.CompletedHandled) return;
+                    var elapsed = (now - tracker.LastSampleAt).TotalSeconds;
+                    if (elapsed >= 0.2)
+                    {
+                        tracker.SpeedBps = tracker.Paused ? 0 : Math.Max(0, (received - tracker.LastReceived) / elapsed);
+                        tracker.LastReceived = received;
+                        tracker.LastSampleAt = now;
+                    }
+                    state = tracker.Paused ? "Paused" : operation.State.ToString();
+                }
+                _store.UpdateDownload(id, received, total, state);
+                DownloadsChanged?.Invoke();
+            }
+
+            operation.BytesReceivedChanged += (_, _) => UpdateLiveState();
             operation.StateChanged += (_, _) =>
             {
-                _store.UpdateDownload(id, operation.BytesReceived, (long)(operation.TotalBytesToReceive ?? 0), operation.State.ToString());
-                DownloadsChanged?.Invoke();
+                if (operation.State == CoreWebView2DownloadState.Completed)
+                {
+                    lock (_downloadLock)
+                    {
+                        if (tracker.CompletedHandled) return;
+                        tracker.CompletedHandled = true;
+                        tracker.SpeedBps = 0;
+                    }
+
+                    var total = (long)(operation.TotalBytesToReceive ?? 0);
+                    var resultPath = string.IsNullOrWhiteSpace(operation.ResultFilePath) ? path : operation.ResultFilePath;
+                    if (DownloadIntegrity.MatchesSize(resultPath, total))
+                    {
+                        _store.UpdateDownload(id, total > 0 ? total : operation.BytesReceived, total, "Completed");
+                        _ = Task.Run(() =>
+                        {
+                            try
+                            {
+                                var sha = DownloadIntegrity.ComputeSha256(resultPath);
+                                _store.SetDownloadChecksum(id, sha);
+                            }
+                            catch (Exception ex)
+                            {
+                                App.Log("download sha256: " + ex.Message);
+                            }
+                            Application.Current?.Dispatcher.BeginInvoke(new Action(() => DownloadsChanged?.Invoke()));
+                        });
+                    }
+                    else
+                    {
+                        _store.UpdateDownload(id, operation.BytesReceived, total, "Incomplete");
+                    }
+                    DownloadsChanged?.Invoke();
+                    return;
+                }
+                UpdateLiveState();
             };
 
             DownloadsChanged?.Invoke();
@@ -1112,6 +1182,95 @@ public sealed class Workspace
         return tab;
     }
 
+    // ---------- управление загрузками ----------
+
+    public double DownloadSpeedBps(long id)
+    {
+        lock (_downloadLock)
+            return _downloadTrackers.TryGetValue(id, out var tracker) ? tracker.SpeedBps : 0;
+    }
+
+    public bool IsDownloadActive(long id)
+    {
+        lock (_downloadLock) return _downloadTrackers.ContainsKey(id);
+    }
+
+    public bool PauseDownload(long id)
+    {
+        DownloadTracker? tracker;
+        lock (_downloadLock)
+        {
+            if (!_downloadTrackers.TryGetValue(id, out tracker) || tracker.Paused || tracker.CompletedHandled) return false;
+            try
+            {
+                tracker.Operation.Pause();
+            }
+            catch (Exception ex)
+            {
+                App.Log("download pause: " + ex.Message);
+                return false;
+            }
+            tracker.Paused = true;
+            tracker.SpeedBps = 0;
+        }
+
+        _store.UpdateDownload(id, tracker.Operation.BytesReceived, (long)(tracker.Operation.TotalBytesToReceive ?? 0), "Paused");
+        DownloadsChanged?.Invoke();
+        return true;
+    }
+
+    public bool ResumeDownload(long id)
+    {
+        DownloadTracker? tracker;
+        lock (_downloadLock)
+        {
+            if (!_downloadTrackers.TryGetValue(id, out tracker) || tracker.CompletedHandled) return false;
+            try
+            {
+                tracker.Operation.Resume();
+            }
+            catch (Exception ex)
+            {
+                App.Log("download resume: " + ex.Message);
+                return false;
+            }
+            tracker.Paused = false;
+            tracker.LastReceived = tracker.Operation.BytesReceived;
+            tracker.LastSampleAt = DateTime.UtcNow;
+        }
+
+        _store.UpdateDownload(id, tracker.Operation.BytesReceived, (long)(tracker.Operation.TotalBytesToReceive ?? 0), "InProgress");
+        DownloadsChanged?.Invoke();
+        return true;
+    }
+
+    public bool CancelDownload(long id)
+    {
+        DownloadTracker? tracker;
+        lock (_downloadLock)
+        {
+            if (!_downloadTrackers.TryGetValue(id, out tracker)) return false;
+            _downloadTrackers.Remove(id);
+            try { tracker.Operation.Cancel(); }
+            catch (Exception ex) { App.Log("download cancel: " + ex.Message); }
+        }
+
+        var path = tracker.Operation.ResultFilePath;
+        long received = tracker.Operation.BytesReceived;
+        long total = (long)(tracker.Operation.TotalBytesToReceive ?? 0);
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception ex)
+        {
+            App.Log("download partial delete: " + ex.Message);
+        }
+        _store.UpdateDownload(id, received, total, "Cancelled");
+        DownloadsChanged?.Invoke();
+        return true;
+    }
+
     // ---------- выход ----------
 
     public void Shutdown()
@@ -1216,3 +1375,4 @@ public sealed class Workspace
         if (Tabs.Count > 0) Status?.Invoke(url);
     }
 }
+

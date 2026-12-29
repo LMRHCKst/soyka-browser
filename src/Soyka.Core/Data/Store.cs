@@ -7,7 +7,7 @@ namespace Soyka.Core.Data;
 
 public sealed record HistoryEntry(string Url, string Title, long VisitedAt, int Visits);
 public sealed record BookmarkEntry(long Id, string Url, string Title, long CreatedAt);
-public sealed record DownloadEntry(long Id, string Url, string Path, long Total, long Received, string State, long StartedAt);
+public sealed record DownloadEntry(long Id, string Url, string Path, long Total, long Received, string State, long StartedAt, string Sha256 = "");
 public sealed record TopSite(string Url, string Title, int Visits);
 public sealed record NoteEntry(long Id, string Url, string Title, string Body, long CreatedAt);
 public sealed record ClosedTabEntry(long Id, string Url, string Title, long ClosedAt);
@@ -104,7 +104,8 @@ public sealed class Store
                 total INTEGER NOT NULL DEFAULT 0,
                 received INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'active',
-                started_at INTEGER NOT NULL);
+                started_at INTEGER NOT NULL,
+                sha256 TEXT NOT NULL DEFAULT '');
 
             CREATE TABLE IF NOT EXISTS settings(
                 key TEXT PRIMARY KEY,
@@ -158,7 +159,34 @@ public sealed class Store
             CREATE INDEX IF NOT EXISTS ix_reading_time ON reading_items(created_at DESC);
             """;
         cmd.ExecuteNonQuery();
+        EnsureDownloadSchema(db);
         EnsureHistoryFts(db);
+    }
+
+    private static void EnsureDownloadSchema(SqliteConnection db)
+    {
+        try
+        {
+            using var check = db.CreateCommand();
+            check.CommandText = "SELECT sha256 FROM downloads LIMIT 1";
+            check.ExecuteScalar();
+            return;
+        }
+        catch (SqliteException)
+        {
+            // Старая база без колонки sha256 — добавим ниже.
+        }
+
+        try
+        {
+            using var alter = db.CreateCommand();
+            alter.CommandText = "ALTER TABLE downloads ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''";
+            alter.ExecuteNonQuery();
+        }
+        catch (SqliteException)
+        {
+            // Параллельный запуск уже добавил колонку — ничего страшного.
+        }
     }
 
     /// <summary>
@@ -809,16 +837,26 @@ public sealed class Store
         cmd.ExecuteNonQuery();
     }
 
+    public void SetDownloadChecksum(long id, string sha256)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "UPDATE downloads SET sha256 = $s WHERE id = $id";
+        cmd.Parameters.AddWithValue("$s", (sha256 ?? "").Trim().ToLowerInvariant());
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
     public IReadOnlyList<DownloadEntry> Downloads()
     {
         using var db = Open();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT id, url, path, total, received, state, started_at FROM downloads ORDER BY started_at DESC LIMIT 100";
+        cmd.CommandText = "SELECT id, url, path, total, received, state, started_at, sha256 FROM downloads ORDER BY started_at DESC LIMIT 100";
         var result = new List<DownloadEntry>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
             result.Add(new DownloadEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
-                reader.GetInt64(3), reader.GetInt64(4), reader.GetString(5), reader.GetInt64(6)));
+                reader.GetInt64(3), reader.GetInt64(4), reader.GetString(5), reader.GetInt64(6), reader.GetString(7)));
         return result;
     }
 
